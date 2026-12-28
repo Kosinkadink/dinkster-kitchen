@@ -72,6 +72,8 @@ def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
 
     Step zero initializes both contiguous FP32 accumulators. Supply a packed
     BF16 output on the last step to round the joined rows without another copy.
+    Output rows must be disjoint and may only overlap part for an exact
+    in-place update. Read-only partial rows may broadcast.
     """
     inputs = _ring_inputs(acc, acc_lse, part, lse, part if out is None else out)
     with torch.cuda.device(acc.device):

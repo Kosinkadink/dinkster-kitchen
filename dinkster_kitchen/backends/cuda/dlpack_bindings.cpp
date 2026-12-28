@@ -19,10 +19,12 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include "cublaslt_runtime.h"
 #include "group_norm_config.h"
@@ -4978,6 +4980,45 @@ static void ring_partial(RingRows q, RingRows k, RingRows v,
         v.stride(0), v.stride(1), v.stride(2), reinterpret_cast<cudaStream_t>(stream));
 }
 
+static void check_ring_output(RingRows part, RingRows out) {
+    const int64_t b = out.shape(0), s = out.shape(1), width = out.shape(2) * 128;
+    const auto ob = out.stride(0), os = out.stride(1);
+    const auto pb = part.stride(0), ps = part.stride(1);
+    if ((b > 1 && ob < width) || (s > 1 && os < width))
+        throw nb::value_error("Ring output rows overlap or have negative strides");
+
+    // Compare row addresses in BF16 elements. An exact in-place update reads
+    // and writes each element in the same lane, unlike a shifted view.
+    const auto dst = reinterpret_cast<uintptr_t>(out.data()) / 2;
+    const auto src = reinterpret_cast<uintptr_t>(part.data()) / 2;
+    const bool inplace = dst == src && ob == pb && os == ps;
+    const bool separate = pb >= 0 && ps >= 0 &&
+        (dst + (b - 1) * ob + (s - 1) * os + width <= src ||
+         src + (b - 1) * pb + (s - 1) * ps + width <= dst);
+    const bool ordered = b == 1 || s == 1 || ob >= (s - 1) * os + width || os >= (b - 1) * ob + width;
+    if (ordered && (separate || inplace)) return;
+
+    // Interleaved views can share a storage span without sharing any rows.
+    std::vector<uintptr_t> starts;
+    starts.reserve(b * s);
+    for (int64_t i = 0; i < b; ++i)
+        for (int64_t j = 0; j < s; ++j)
+            starts.push_back(dst + i * ob + j * os);
+    std::sort(starts.begin(), starts.end());
+    for (size_t i = 1; i < starts.size(); ++i)
+        if (starts[i] < starts[i - 1] + width)
+            throw nb::value_error("Ring output rows overlap");
+    if (separate || inplace) return;
+    for (int64_t i = 0; i < b; ++i) {
+        for (int64_t j = 0; j < s; ++j) {
+            const auto row = src + i * pb + j * ps;
+            auto it = std::upper_bound(starts.begin(), starts.end(), row - width);
+            if (it != starts.end() && *it < row + width)
+                throw nb::value_error("Ring output and partial rows overlap");
+        }
+    }
+}
+
 static void ring_update(nb::ndarray<float, nb::ndim<4>, nb::c_contig, nb::device::cuda> acc,
                         RingLse acc_lse, RingRows part, RingLse lse, int step, RingRows out,
                         bool write, uintptr_t stream) {
@@ -4992,6 +5033,7 @@ static void ring_update(nb::ndarray<float, nb::ndim<4>, nb::c_contig, nb::device
             t.shape(0) != b || t.shape(1) != s || t.shape(2) != h || t.shape(3) != 128 ||
             t.stride(3) != 1 || (h > 1 && t.stride(2) != 128))
             throw nb::value_error("Ring requires BF16 [B,S,H,128] rows with packed heads");
+    if (write) check_ring_output(part, out);
     launch_ring_update(acc.data(), acc_lse.data(), part.data(), lse.data(), write ? out.data() : nullptr,
         b, s, h, step == 0, part.stride(0), part.stride(1), out.stride(0), out.stride(1),
         reinterpret_cast<cudaStream_t>(stream));
