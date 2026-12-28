@@ -90,6 +90,25 @@ def test_ring_update_overlapping_rows():
 
 @requires_flash_decode
 @pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_update_overlapping_lse():
+    acc = torch.zeros(1, 7, 3, 128, device="cuda")
+    part = torch.ones_like(acc, dtype=torch.bfloat16)
+    buf = torch.arange(42, device="cuda", dtype=torch.float32)
+    before = buf.clone()
+    mass, lse = buf.view(2, 1, 3, 7)
+    shifted = buf[1:22].view_as(mass)
+    alias = acc.flatten()[-21:].view_as(mass)
+    for weights, incoming in ((mass, shifted), (shifted, mass), (mass, mass), (alias, lse), (mass, alias)):
+        with pytest.raises(ValueError, match="overlap"):
+            ck.ring_update(acc, weights, part, incoming, 0)
+        assert not acc.count_nonzero() and torch.equal(buf, before)
+
+    ck.ring_update(acc, mass, part, lse, 0)
+    assert torch.equal(mass, lse) and torch.equal(acc, part.float())
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
 def test_ring_nonfinite_partition_preserves_previous_rows():
     acc = torch.full((1, 3, 1, 128), 1.25, device="cuda")
     mass = torch.full((1, 1, 3), -2.5, device="cuda")
