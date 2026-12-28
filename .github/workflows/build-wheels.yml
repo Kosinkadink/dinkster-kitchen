@@ -47,9 +47,7 @@ jobs:
         env:
           CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
 
-          # Build for Python 3.10, 3.11, and 3.12
-          # 3.10/3.11 will be version-specific, 3.12 will be abi3 (stable ABI)
-          CIBW_BUILD: "cp310-manylinux_x86_64 cp311-manylinux_x86_64 cp312-manylinux_x86_64"
+          CIBW_BUILD: "cp312-manylinux_x86_64"
           CIBW_SKIP: "*-musllinux_*"
 
           CIBW_BEFORE_ALL_LINUX: |
@@ -121,32 +119,8 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" "$RUNNER_TEMP/ccache-$ccache_version-linux-x86_64-musl-static/ccache" --show-stats
 
-      - name: Verify Linux wheels contain the CUDA extension
-        shell: bash
-        run: |
-          python - <<'PY'
-          import zipfile
-          from pathlib import Path
-
-          wheels = sorted(Path("wheelhouse").glob("*manylinux*.whl"))
-          if not wheels:
-              raise SystemExit("No manylinux wheels found")
-
-          for wheel in wheels:
-              # 3.10/3.11 are version-specific; 3.12 must stay abi3 or it silently
-              # stops covering 3.13+. Assert the tag before the member checks below.
-              pytag, abitag = wheel.name.split("-")[-3:-1]
-              if pytag == "cp312" and abitag != "abi3":
-                  raise SystemExit(f"{wheel.name}: cp312 wheel lost its abi3 tag (got {abitag})")
-              with zipfile.ZipFile(wheel) as zf:
-                  names = zf.namelist()
-              has_cuda = any(
-                  name.startswith("dinkster_kitchen/backends/cuda/_C") and name.endswith(".so")
-                  for name in names
-              )
-              if not has_cuda:
-                  raise SystemExit(f"{wheel.name} does not contain the CUDA extension")
-          PY
+      - name: Verify Linux CUDA wheel
+        run: python .github/check_wheel.py wheelhouse manylinux_x86_64
 
       - name: Build CPU-only wheel (py3-none-any)
         shell: bash
@@ -155,6 +129,7 @@ jobs:
           pip install build setuptools wheel
           # Build the pure Python variant.
           python setup.py bdist_wheel --no-cuda --no-hip
+          python .github/check_wheel.py dist any
           # Move to wheelhouse directory
           mv dist/*py3-none-any.whl wheelhouse/
 
@@ -209,8 +184,7 @@ jobs:
           # Use manylinux_2_28 for ARM64
           CIBW_MANYLINUX_AARCH64_IMAGE: quay.io/pypa/manylinux_2_28_aarch64
 
-          # Build for Python 3.10, 3.11, and 3.12 on ARM64
-          CIBW_BUILD: "cp310-manylinux_aarch64 cp311-manylinux_aarch64 cp312-manylinux_aarch64"
+          CIBW_BUILD: "cp312-manylinux_aarch64"
           CIBW_SKIP: "*-musllinux_*"
 
           # Native ARM64 runner - no emulation needed
@@ -298,6 +272,9 @@ jobs:
           echo "Built wheels:"
           ls -1 wheelhouse/*.whl
 
+      - name: Verify Linux ARM64 CUDA wheel
+        run: python .github/check_wheel.py wheelhouse manylinux_aarch64
+
       - name: Upload Linux ARM64 CUDA wheel
         uses: actions/upload-artifact@v4
         with:
@@ -311,7 +288,7 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12"]
 
     steps:
       - name: Checkout code
@@ -367,7 +344,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Create python3.lib for stable ABI
-        if: matrix.python-version == '3.12'
         shell: pwsh
         run: |
           # Create python3.lib for stable ABI support
@@ -401,55 +377,11 @@ jobs:
         shell: bash
         run: python setup.py bdist_wheel
 
-      - name: Verify the Windows wheel contains the CUDA extension
+      - name: Verify Windows CUDA wheel
         shell: bash
         run: |
           pip install pefile
-          python - <<'PY'
-          import re
-          import zipfile
-          from pathlib import Path
-
-          import pefile
-
-          wheels = sorted(Path("dist").glob("*.whl"))
-          if not wheels:
-              raise SystemExit("No wheels found")
-
-          for wheel in wheels:
-              # 3.10/3.11 are version-specific; 3.12 must stay abi3 or it silently
-              # stops covering 3.13+. Assert the tag before the member/linkage checks.
-              pytag, abitag = wheel.name.split("-")[-3:-1]
-              if pytag == "cp312" and abitag != "abi3":
-                  raise SystemExit(f"{wheel.name}: cp312 wheel lost its abi3 tag (got {abitag})")
-              with zipfile.ZipFile(wheel) as zf:
-                  names = zf.namelist()
-                  pyds = [n for n in names
-                          if n.startswith("dinkster_kitchen/backends/") and n.endswith(".pyd")]
-
-                  if not any(n.startswith("dinkster_kitchen/backends/cuda/_C") for n in pyds):
-                      raise SystemExit(f"{wheel.name} does not contain the CUDA extension")
-
-                  # An abi3-tagged wheel must link the stable python3.dll, not a
-                  # versioned interpreter DLL, or it is version-locked despite the tag.
-                  if "abi3" in wheel.name:
-                      for n in pyds:
-                          # No import directory means no python3.dll either, which
-                          # the check below reports; the attribute is absent rather
-                          # than empty in that case.
-                          pe = pefile.PE(data=zf.read(n))
-                          imports = {
-                              entry.dll.decode("ascii", "replace").lower()
-                              for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])
-                          }
-                          versioned = sorted(d for d in imports if re.fullmatch(r"python3\d+\.dll", d))
-                          if "python3.dll" not in imports or versioned:
-                              raise SystemExit(
-                                  f"{wheel.name}:{n} is not stable-ABI linked "
-                                  f"(python3.dll missing or versioned {versioned})"
-                              )
-                          print(f"  {n}: abi3 OK (links python3.dll)")
-          PY
+          python .github/check_wheel.py dist win_amd64
 
       - name: Report compiler-cache statistics
         shell: pwsh
@@ -476,7 +408,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12"]
 
     steps:
       - name: Checkout code
@@ -523,7 +455,7 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12"]
 
     steps:
       - name: Checkout code
@@ -565,7 +497,6 @@ jobs:
 
   # Windows on ARM CUDA wheels via CUDA Toolkit 13.4 developer preview
   # (https://packages.nvidia.com/prerelease/cuda/13.4.0/...).
-  # WoA ships only the Stable ABI (cp312-abi3) wheel - no 3.10/3.11 builds.
   build_wheels_windows_arm:
     name: Build Windows ARM abi3 wheel
     if: github.repository == 'Kosinkadink/dinkster-kitchen'
@@ -839,6 +770,12 @@ jobs:
               print(f"{p.name}: {p.stat().st_size} bytes")
           PY
 
+      - name: Verify Windows ARM CUDA wheel
+        shell: bash
+        run: |
+          pip install pefile
+          python .github/check_wheel.py dist win_arm64
+
       - name: Upload Windows ARM abi3 wheel
         uses: actions/upload-artifact@v4
         with:
@@ -927,18 +864,6 @@ jobs:
           name: wheels-linux-arm64-cuda
           path: wheel-artifacts/linux-arm64-cuda
 
-      - name: Download Windows CUDA wheel (3.10)
-        uses: actions/download-artifact@v4
-        with:
-          name: wheels-windows-cuda-3.10
-          path: wheel-artifacts/windows-cuda-3.10
-
-      - name: Download Windows CUDA wheel (3.11)
-        uses: actions/download-artifact@v4
-        with:
-          name: wheels-windows-cuda-3.11
-          path: wheel-artifacts/windows-cuda-3.11
-
       - name: Download Windows CUDA wheel (3.12)
         uses: actions/download-artifact@v4
         with:
@@ -979,14 +904,8 @@ jobs:
           # One slot per wheel the matrix produces, keyed by (python tag, ABI
           # tag, platform slot). Anything missing or extra fails the release.
           required_slots = [
-              ("cp310", "cp310", "manylinux_x86_64"),
-              ("cp311", "cp311", "manylinux_x86_64"),
               ("cp312", "abi3", "manylinux_x86_64"),
-              ("cp310", "cp310", "manylinux_aarch64"),
-              ("cp311", "cp311", "manylinux_aarch64"),
               ("cp312", "abi3", "manylinux_aarch64"),
-              ("cp310", "cp310", "win_amd64"),
-              ("cp311", "cp311", "win_amd64"),
               ("cp312", "abi3", "win_amd64"),
               ("cp312", "abi3", "win_arm64"),
               ("py3", "none", "any"),
