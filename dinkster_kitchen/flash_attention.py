@@ -70,7 +70,9 @@ def _ring_attention(q, k, v, scale, *, ck_int8, partial):
 def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
     """Merge packed BF16 [B,S,H,128] rows and FP32 natural LSE [B,H,S] in place.
 
-    Step zero initializes both contiguous FP32 accumulators. Supply a packed
+    Step zero initializes both contiguous FP32 accumulators. Each accumulator
+    needs storage independent of the other accumulator and all inputs and
+    outputs. Disjoint slices of one allocation are valid. Supply a packed
     BF16 output on the last step to round the joined rows without another copy.
     Output rows must be disjoint and may only overlap part for an exact
     in-place update. Read-only partial rows may broadcast.

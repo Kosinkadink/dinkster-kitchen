@@ -5028,6 +5028,14 @@ static void ring_update(nb::ndarray<float, nb::ndim<4>, nb::c_contig, nb::device
     for (auto t : {acc_lse, lse})
         if (t.device_id() != acc.device_id() || t.shape(0) != b || t.shape(1) != h || t.shape(2) != s)
             throw nb::value_error("Ring LSE must be contiguous FP32 [B,H,S]");
+    // Contiguous slices can still alias another warp's inputs or stores.
+    const auto overlaps = [](const auto& x, const auto& y) {
+        const auto a = reinterpret_cast<uintptr_t>(x.data());
+        const auto b = reinterpret_cast<uintptr_t>(y.data());
+        return a < b + y.nbytes() && b < a + x.nbytes();
+    };
+    if (overlaps(acc_lse, lse) || overlaps(acc, acc_lse) || overlaps(acc, lse))
+        throw nb::value_error("Ring FP32 accumulators and incoming LSE must not overlap");
     for (auto t : {part, out})
         if (t.device_id() != acc.device_id() || map_dtype_to_code(t.dtype()) != 2 ||
             t.shape(0) != b || t.shape(1) != s || t.shape(2) != h || t.shape(3) != 128 ||
