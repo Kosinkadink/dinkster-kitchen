@@ -17,6 +17,7 @@ struct DecodeParams {
     float* __restrict__ softmax_lseaccum_ptr;
     int64_t q_batch_stride, q_row_stride, q_head_stride;
     int64_t k_batch_stride, k_row_stride, k_head_stride;
+    int64_t v_batch_stride, v_row_stride, v_head_stride;
     int64_t o_batch_stride, o_row_stride, o_head_stride;
     int b, h, h_h_k_ratio, seqlen_q, seqlen_k, d_rounded, num_splits, window;
     float scale_softmax, scale_softmax_log2;
@@ -31,7 +32,7 @@ __device__ void compute_decode(const DecodeParams& p) {
     const int head = Split ? blockIdx.z % p.h : blockIdx.z;
     const int split = Split ? blockIdx.y : 0;
     const int m_block = blockIdx.x;
-    const int end = p.kv_lengths[batch];
+    const int end = p.kv_lengths ? p.kv_lengths[batch] : p.seqlen_k;
     const int length = max(0, min(end, p.seqlen_k));
     const int per_split = cute::ceil_div(cute::ceil_div(p.seqlen_k, BN), p.num_splits);
     const int first = split * per_split;
@@ -39,6 +40,7 @@ __device__ void compute_decode(const DecodeParams& p) {
     const int row_start = m_block * BM;
     const int64_t q_base = batch * p.q_batch_stride + head * p.q_head_stride;
     const int64_t k_base = batch * p.k_batch_stride + (head / p.h_h_k_ratio) * p.k_head_stride;
+    const int64_t v_base = batch * p.v_batch_stride + (head / p.h_h_k_ratio) * p.v_head_stride;
     const int64_t o_base = batch * p.o_batch_stride + head * p.o_head_stride;
     const int64_t lse_base = ((split * p.b + batch) * p.h + head) * p.seqlen_q;
     const int64_t accum_base = lse_base * D;
@@ -66,8 +68,8 @@ __device__ void compute_decode(const DecodeParams& p) {
                          Shape<Int<BM>, Int<D>>{}, make_stride(p.q_row_stride, _1{}));
     auto gK = make_tensor(make_gmem_ptr(static_cast<const Element*>(p.k_ptr) + k_base + (last - 1) * BN * p.k_row_stride),
                          Shape<Int<BN>, Int<D>>{}, make_stride(p.k_row_stride, _1{}));
-    auto gV = make_tensor(make_gmem_ptr(static_cast<const Element*>(p.v_ptr) + k_base + (last - 1) * BN * p.k_row_stride),
-                         Shape<Int<BN>, Int<D>>{}, make_stride(p.k_row_stride, _1{}));
+    auto gV = make_tensor(make_gmem_ptr(static_cast<const Element*>(p.v_ptr) + v_base + (last - 1) * BN * p.v_row_stride),
+                         Shape<Int<BN>, Int<D>>{}, make_stride(p.v_row_stride, _1{}));
     typename Traits::GmemTiledCopyQKV copy_qkv;
     auto copy_thread = copy_qkv.get_thread_slice(threadIdx.x);
     auto tQgQ = copy_thread.partition_S(gQ);
@@ -135,7 +137,7 @@ __device__ void compute_decode(const DecodeParams& p) {
         FLASH_NAMESPACE::cp_async_wait<0>();
         __syncthreads();
         if (block > first) {
-            tKgK.data() = tKgK.data() + (-int(BN * p.k_row_stride));
+            tKgK.data() = tKgK.data() + (-BN * p.k_row_stride);
             FLASH_NAMESPACE::copy<true, true>(copy_qkv, tKgK, tKsK, tKVcKV, predicate);
             cute::cp_async_fence();
         }
@@ -144,7 +146,7 @@ __device__ void compute_decode(const DecodeParams& p) {
         auto probability = FLASH_NAMESPACE::convert_type<Element>(scores);
         auto rP = make_tensor(probability.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Traits::TiledMma>(probability.layout()));
         FLASH_NAMESPACE::gemm_rs(acc_o, rP, rVt, tOsVt, mma, copy_V, thread_V);
-        tVgV.data() = tVgV.data() + (-int(BN * p.k_row_stride));
+        tVgV.data() = tVgV.data() + (-BN * p.v_row_stride);
     }
     auto lse = softmax.template normalize_softmax_lse<false, Split>(acc_o, p.scale_softmax);
     auto coords = mma_thread.partition_C(make_identity_tensor(Shape<Int<BM>, Int<D>>{}));

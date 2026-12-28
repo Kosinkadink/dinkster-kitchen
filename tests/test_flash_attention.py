@@ -25,6 +25,35 @@ IS_TURING = (
 DECODE_DTYPE = torch.float16 if IS_TURING else torch.bfloat16
 
 
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_uneven_partitions():
+    generator = torch.Generator(device="cuda").manual_seed(1064)
+    opts = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+    with torch.cuda.stream(torch.cuda.Stream()):
+        q = torch.randn(2, 133, 3, 3, 128, **opts)[:, :, 0].transpose(1, 2)
+        k = torch.randn(2, 115, 3, 128, **opts).transpose(1, 2)
+        v = torch.randn(2, 3, 115, 128, **opts)
+        acc = torch.full((2, 133, 3, 128), torch.nan, device="cuda")
+        mass = torch.full((2, 3, 133), torch.nan, device="cuda")
+        dest = q.new_zeros(2, 266, 3, 128)
+        scores = (q.float() @ k.float().transpose(-1, -2)) / 128**0.5
+        for step, span in enumerate((slice(0, 37), slice(37, None))):
+            part, lse = ck.ring_partial_bf16(q, k[:, :, span], v[:, :, span], 128**-0.5)
+            assert part.transpose(1, 2).is_contiguous() and part.dtype == torch.bfloat16
+            assert lse.is_contiguous() and lse.dtype == torch.float32
+            torch.testing.assert_close(lse, scores[..., span].logsumexp(-1), atol=2e-5, rtol=0)
+            ck.ring_update(acc, mass, part.transpose(1, 2), lse, step, dest[:, ::2] if step else None)
+        torch.testing.assert_close(mass, scores.logsumexp(-1), atol=2e-5, rtol=0)
+        expected = scores.softmax(-1) @ v.float()
+        torch.testing.assert_close(acc.transpose(1, 2), expected, atol=0.005, rtol=0.01)
+        assert torch.equal(dest[:, ::2], acc.bfloat16()) and not dest[:, 1::2].count_nonzero()
+        with pytest.raises(ValueError, match="scale"):
+            ck.ring_partial_bf16(q, k, v, 0.125)
+        with pytest.raises(ValueError, match="aligned"):
+            ck.ring_partial_bf16(q, k, v[..., 1:])
+
+
 def _decode_operands(batch=2, capacity=256, kv_heads=2, groups=4, head_dim=128):
     heads = kv_heads * groups
     q = torch.randn(batch, 1, heads, head_dim, device="cuda", dtype=DECODE_DTYPE)

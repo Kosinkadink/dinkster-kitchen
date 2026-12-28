@@ -14,6 +14,47 @@ else:
 _MINIMUM_CAPABILITY = (8, 0)
 
 
+def _ring_inputs(*tensors):
+    device = tensors[0].device
+    if device.type != "cuda" or any(t.device != device or t.requires_grad for t in tensors):
+        raise ValueError("Ring requires inference tensors on one CUDA device")
+    if _hip_backend or not hasattr(_cuda_backend._C, "ring_partial") or torch.cuda.get_device_capability(device) < (8, 0):
+        raise RuntimeError("BF16 Ring requires the Kitchen CUDA extension on SM80 or newer")
+    return map(_cuda_backend._wrap_for_dlpack, tensors)
+
+
+def ring_partial_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Attend over one noncausal partition of BF16 [B,H,S,128] keys and values.
+
+    Uses 1/sqrt(128). Returns BF16 [B,H,Q,128] backed by packed [B,Q,H,128]
+    rows and contiguous FP32 natural log-sum-exp [B,H,Q].
+    """
+    b, h, s, d = q.shape
+    inputs = _ring_inputs(q, k, v)
+    with torch.cuda.device(q.device):
+        out = q.new_empty((b, s, h, d))
+        lse = q.new_empty((b, h, s), dtype=torch.float32)
+        _cuda_backend._C.ring_partial(
+            *inputs, _cuda_backend._wrap_for_dlpack(out), _cuda_backend._wrap_for_dlpack(lse),
+            128**-0.5 if scale is None else scale, torch.cuda.current_stream().cuda_stream,
+        )
+    return out.transpose(1, 2), lse
+
+
+def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
+    """Merge packed BF16 [B,S,H,128] rows and FP32 natural LSE [B,H,S] in place.
+
+    Step zero initializes both contiguous FP32 accumulators. Supply a packed
+    BF16 output on the last step to round the joined rows without another copy.
+    """
+    inputs = _ring_inputs(acc, acc_lse, part, lse, part if out is None else out)
+    with torch.cuda.device(acc.device):
+        a, weights, rows, mass, dest = inputs
+        _cuda_backend._C.ring_update(
+            a, weights, rows, mass, step, dest, out is not None, torch.cuda.current_stream().cuda_stream,
+        )
+
+
 def is_available(device: torch.device | None = None) -> bool:
     """Return whether flash attention decode is available on the requested device."""
     if device is not None and device.type != "cuda":
