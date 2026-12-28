@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+env:
+  DINKSTER_KITCHEN_BUILD_NO_HIP: "1"
+  # Backend dispatch tests can simulate AMD devices even on CPU runners.
+  PYTEST_ADDOPTS: "-k 'not hip and not rocm'"
+
 jobs:
   build_wheels_linux:
     name: Build Linux wheels
@@ -29,7 +34,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-4.13.6-linux-x86_64-cuda13-${{ hashFiles('setup.py', 'dinkster_kitchen/backends/cuda/**', 'dinkster_kitchen/backends/hip/**', 'third_party/cutlass/.git') }}
+          key: ccache-4.13.6-linux-x86_64-cuda13-${{ hashFiles('setup.py', 'dinkster_kitchen/backends/cuda/**', 'third_party/cutlass/.git') }}
           restore-keys: |
             ccache-4.13.6-linux-x86_64-cuda13-
       - name: Set up Python 3.12
@@ -37,10 +42,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Build one wheel containing both CUDA and HIP native extensions.
-      # cibuildwheel invokes setup.py once inside a manylinux container. The
-      # explicit HIP opt-in emits cuda/_C*.so plus hip/_C*.so.
-      - name: Build CUDA+HIP wheel (manylinux)
+      - name: Build CUDA wheel (manylinux)
         uses: pypa/cibuildwheel@v2.22.0
         env:
           CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
@@ -50,37 +52,12 @@ jobs:
           CIBW_BUILD: "cp310-manylinux_x86_64 cp311-manylinux_x86_64 cp312-manylinux_x86_64"
           CIBW_SKIP: "*-musllinux_*"
 
-          # Install CUDA 13.0 and ROCm HIP SDK inside the same container so the
-          # wheel contains both native backends.
           CIBW_BEFORE_ALL_LINUX: |
             # Install dnf plugins for config-manager command
             dnf install -y dnf-plugins-core
             # Add NVIDIA CUDA repository for RHEL 8
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            # Add AMD ROCm repository for RHEL 8 / manylinux_2_28. Signature checks
-            # stay on: these RPMs carry the compiler that builds the shipped wheel.
-            printf '%s\n' \
-              '[rocm]' \
-              'name=ROCm 7.2 repository' \
-              'baseurl=https://repo.radeon.com/rocm/el8/7.2.4/main' \
-              'enabled=1' \
-              'priority=50' \
-              'gpgcheck=1' \
-              'gpgkey=https://repo.radeon.com/rocm/rocm.gpg.key' \
-              '' \
-              '[amdgraphics]' \
-              'name=AMD Graphics 7.2 repository' \
-              'baseurl=https://repo.radeon.com/graphics/7.2.4/el/8/main/x86_64/' \
-              'enabled=1' \
-              'priority=50' \
-              'gpgcheck=1' \
-              'gpgkey=https://repo.radeon.com/rocm/rocm.gpg.key' \
-              >/etc/yum.repos.d/rocm.repo
-            rpm --import https://repo.radeon.com/rocm/rocm.gpg.key
-            dnf clean all
-            # Install only the CUDA packages needed for compilation, plus HIP SDK.
             dnf install -y cuda-nvcc-13-0 cuda-cudart-devel-13-0 libcublas-devel-13-0 libnvjitlink-devel-13-0
-            dnf install -y rocm-hip-sdk rocm-device-libs
             # Install Python development headers (fallback for CMake FindPython)
             dnf install -y python3-devel curl ninja-build tar xz
             # EL8 ships ccache 3.7.7, which predates NVCC -x cu handling.
@@ -100,28 +77,20 @@ jobs:
             ccache --version
             # Reset counters, but retain restored compiler objects.
             CCACHE_DIR=/host${{ github.workspace }}/.ccache ccache --zero-stats
-            # Verify compiler installations
             /usr/local/cuda-13.0/bin/nvcc --version
-            /opt/rocm/bin/amdclang++ --version
-            /opt/rocm/bin/hipcc --version
 
-          # Set CUDA and ROCm environments.
           CIBW_ENVIRONMENT_LINUX: >
             CUDA_HOME=/usr/local/cuda-13.0
-            ROCM_HOME=/opt/rocm
-            ROCM_PATH=/opt/rocm
-            PATH=/usr/local/cuda-13.0/bin:/opt/rocm/bin:$PATH
-            LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:/opt/rocm/lib:/opt/rocm/lib64:$LD_LIBRARY_PATH
+            PATH=/usr/local/cuda-13.0/bin:$PATH
+            LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$LD_LIBRARY_PATH
             LIBRARY_PATH=/usr/local/cuda-13.0/lib64/stubs:$LIBRARY_PATH
             CMAKE_GENERATOR=Ninja
-            DINKSTER_KITCHEN_BUILD_HIP=1
+            DINKSTER_KITCHEN_BUILD_NO_HIP=1
             COMFY_CUDA_COMPILER_LAUNCHER=ccache
             COMFY_CXX_COMPILER_LAUNCHER=ccache
             CCACHE_DIR=/host${{ github.workspace }}/.ccache
             CCACHE_BASEDIR=/project
             CCACHE_COMPILERCHECK=content
-          # COMFY_HIP_ARCHS is unset on purpose: with no AMD GPU visible,
-          # setup_hip_extension() already builds DEFAULT_HIP_ARCHS.
 
           # Report the previous interpreter build's cache result, then install build dependencies.
           CIBW_BEFORE_BUILD: |
@@ -129,8 +98,7 @@ jobs:
             ccache --show-stats
             pip install nanobind cmake setuptools wheel
 
-          # Repair wheel for manylinux compliance, excluding GPU runtime libs.
-          # Users must have the matching CUDA or ROCm runtime installed locally.
+          # Users supply the CUDA runtime.
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >
             auditwheel repair -w {dest_dir} {wheel}
             --exclude libcuda.so.1
@@ -139,15 +107,6 @@ jobs:
             --exclude libcublas.so.13
             --exclude libcublasLt.so.13
             --exclude libnvJitLink.so.13
-            --exclude libamdhip64.so.7
-            --exclude libamdhip64.so
-            --exclude libhsa-runtime64.so.1
-            --exclude libhsa-runtime64.so
-            --exclude libamd_comgr.so.3
-            --exclude libamd_comgr.so
-            --exclude libdrm.so.2
-            --exclude libdrm_amdgpu.so.1
-            --exclude librocm-core.so.1
 
         with:
           output-dir: wheelhouse
@@ -162,7 +121,7 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" "$RUNNER_TEMP/ccache-$ccache_version-linux-x86_64-musl-static/ccache" --show-stats
 
-      - name: Verify Linux wheels contain CUDA and HIP extensions
+      - name: Verify Linux wheels contain the CUDA extension
         shell: bash
         run: |
           python - <<'PY'
@@ -185,13 +144,8 @@ jobs:
                   name.startswith("dinkster_kitchen/backends/cuda/_C") and name.endswith(".so")
                   for name in names
               )
-              has_hip = any(
-                  name.startswith("dinkster_kitchen/backends/hip/_C") and name.endswith(".so")
-                  for name in names
-              )
-              print(f"{wheel.name}: cuda={has_cuda} hip={has_hip}")
-              if not has_cuda or not has_hip:
-                  raise SystemExit(f"{wheel.name} does not contain both CUDA and HIP extensions")
+              if not has_cuda:
+                  raise SystemExit(f"{wheel.name} does not contain the CUDA extension")
           PY
 
       - name: Build CPU-only wheel (py3-none-any)
@@ -199,7 +153,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install build setuptools wheel
-          # Build pure Python variant (no native CUDA/HIP extensions)
+          # Build the pure Python variant.
           python setup.py bdist_wheel --no-cuda --no-hip
           # Move to wheelhouse directory
           mv dist/*py3-none-any.whl wheelhouse/
@@ -211,10 +165,10 @@ jobs:
           echo "Built wheels:"
           ls -1 wheelhouse/*.whl
 
-      - name: Upload Linux CUDA+HIP wheel
+      - name: Upload Linux CUDA wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-linux-cuda-hip
+          name: wheels-linux-cuda
           path: wheelhouse/*manylinux*.whl
           if-no-files-found: error
 
@@ -300,6 +254,7 @@ jobs:
             LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$LD_LIBRARY_PATH
             LIBRARY_PATH=/usr/local/cuda-13.0/lib64/stubs:$LIBRARY_PATH
             CMAKE_GENERATOR=Ninja
+            DINKSTER_KITCHEN_BUILD_NO_HIP=1
             COMFY_CUDA_COMPILER_LAUNCHER=ccache
             COMFY_CXX_COMPILER_LAUNCHER=ccache
             CCACHE_DIR=/host${{ github.workspace }}/.ccache
@@ -368,7 +323,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-windows-x86_64-cuda13-py${{ matrix.python-version }}-${{ hashFiles('setup.py', 'dinkster_kitchen/backends/cuda/**', 'dinkster_kitchen/backends/hip/**', 'third_party/cutlass/.git') }}
+          key: ccache-windows-x86_64-cuda13-py${{ matrix.python-version }}-${{ hashFiles('setup.py', 'dinkster_kitchen/backends/cuda/**', 'third_party/cutlass/.git') }}
           restore-keys: |
             ccache-windows-x86_64-cuda13-py${{ matrix.python-version }}-
             ccache-windows-x86_64-cuda13-
@@ -440,52 +395,13 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          # ninja: CMake's default Windows generator is Visual Studio, which has no
-          # HIP language support, so setup.py drives the HIP build with Ninja.
           pip install build setuptools wheel nanobind ninja
 
-      - name: Install ROCm HIP SDK (Windows)
+      - name: Build CUDA wheel
         shell: bash
-        env:
-          ROCM_SDK_VERSION: "7.2.1"
-        run: |
-          # ROCm on Windows is not on PyPI (pypi.org/project/rocm-sdk-devel is a 0.1.0
-          # placeholder), so the toolchain comes from AMD's own release directory, the
-          # same host the Linux job takes its RPMs from. Pinned to a versioned release,
-          # so the toolchain cannot drift under a given commit.
-          #
-          # setup.py finds the toolchain via `python -m rocm_sdk path --root`; no
-          # ROCM_PATH and no Visual Studio developer shell are needed.
-          #
-          # [libraries] is not optional here even though these kernels never call
-          # hipBLAS: expanding the devel tree hardlinks against it, and the install
-          # fails without it. The compiler it ships is not tied to a GPU family and
-          # builds every gfx in COMFY_HIP_ARCHS, RDNA2 through RDNA4.
-          #
-          # --no-index keeps the whole resolve inside AMD's directory rather than
-          # leaving PyPI open for it, and PyPI does hold placeholder projects under
-          # these names. The meta-package is an sdist, so --no-build-isolation is
-          # what lets its build requirements come from the step above instead of an
-          # index that is no longer reachable.
-          pip install --no-index --no-build-isolation \
-            --find-links "https://repo.radeon.com/rocm/windows/rocm-rel-${ROCM_SDK_VERSION}/" \
-            "rocm[libraries,devel]==${ROCM_SDK_VERSION}"
-          python -m rocm_sdk path --root
+        run: python setup.py bdist_wheel
 
-      - name: Build CUDA+HIP wheel
-        shell: bash
-        env:
-          DINKSTER_KITCHEN_BUILD_HIP: "1"
-        run: |
-          # The explicit HIP opt-in emits cuda/_C* plus hip/_C* into one wheel.
-          # Python 3.12 produces an abi3 wheel (both extensions are built
-          # against the limited API); 3.10/3.11 stay version-specific.
-          #
-          # COMFY_HIP_ARCHS is unset on purpose: with no AMD GPU visible,
-          # setup_hip_extension() already builds DEFAULT_HIP_ARCHS.
-          python setup.py bdist_wheel
-
-      - name: Verify the Windows wheel contains CUDA and HIP extensions
+      - name: Verify the Windows wheel contains the CUDA extension
         shell: bash
         run: |
           pip install pefile
@@ -511,15 +427,8 @@ jobs:
                   pyds = [n for n in names
                           if n.startswith("dinkster_kitchen/backends/") and n.endswith(".pyd")]
 
-                  def has(backend):
-                      return any(
-                          n.startswith(f"dinkster_kitchen/backends/{backend}/_C")
-                          and n.endswith(".pyd")
-                          for n in names
-                      )
-                  print(f"{wheel.name}: cuda={has('cuda')} hip={has('hip')}")
-                  if not has("cuda") or not has("hip"):
-                      raise SystemExit(f"{wheel.name} does not contain both extensions")
+                  if not any(n.startswith("dinkster_kitchen/backends/cuda/_C") for n in pyds):
+                      raise SystemExit(f"{wheel.name} does not contain the CUDA extension")
 
                   # An abi3-tagged wheel must link the stable python3.dll, not a
                   # versioned interpreter DLL, or it is version-locked despite the tag.
@@ -556,7 +465,7 @@ jobs:
       - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-windows-cuda-hip-${{ matrix.python-version }}
+          name: wheels-windows-cuda-${{ matrix.python-version }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -604,7 +513,6 @@ jobs:
       - name: Run tests
         shell: bash
         run: |
-          # Run all tests - conftest handles backend availability
           # Tests requiring CUDA will be skipped on CPU-only runners
           python -m pytest tests/ -v --tb=short
 
@@ -631,7 +539,7 @@ jobs:
       - name: Download Windows wheel
         uses: actions/download-artifact@v4
         with:
-          name: wheels-windows-cuda-hip-${{ matrix.python-version }}
+          name: wheels-windows-cuda-${{ matrix.python-version }}
           path: dist/
 
       - name: Install wheel and test dependencies
@@ -652,7 +560,6 @@ jobs:
       - name: Run tests
         shell: bash
         run: |
-          # Run all tests - conftest handles backend availability
           # Tests requiring CUDA will be skipped on CPU-only runners
           python -m pytest tests/ -v --tb=short
 
@@ -980,7 +887,6 @@ jobs:
       - name: Run tests
         shell: bash
         run: |
-          # Run all tests - conftest handles backend availability
           # Tests requiring CUDA will be skipped on CPU-only runners
           python -m pytest tests/ -v --tb=short
 
@@ -1009,11 +915,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download Linux CUDA+HIP wheels
+      - name: Download Linux CUDA wheels
         uses: actions/download-artifact@v4
         with:
-          name: wheels-linux-cuda-hip
-          path: wheel-artifacts/linux-cuda-hip
+          name: wheels-linux-cuda
+          path: wheel-artifacts/linux-cuda
 
       - name: Download Linux ARM64 CUDA wheels
         uses: actions/download-artifact@v4
@@ -1021,23 +927,23 @@ jobs:
           name: wheels-linux-arm64-cuda
           path: wheel-artifacts/linux-arm64-cuda
 
-      - name: Download Windows CUDA+HIP wheel (3.10)
+      - name: Download Windows CUDA wheel (3.10)
         uses: actions/download-artifact@v4
         with:
-          name: wheels-windows-cuda-hip-3.10
-          path: wheel-artifacts/windows-cuda-hip-3.10
+          name: wheels-windows-cuda-3.10
+          path: wheel-artifacts/windows-cuda-3.10
 
-      - name: Download Windows CUDA+HIP wheel (3.11)
+      - name: Download Windows CUDA wheel (3.11)
         uses: actions/download-artifact@v4
         with:
-          name: wheels-windows-cuda-hip-3.11
-          path: wheel-artifacts/windows-cuda-hip-3.11
+          name: wheels-windows-cuda-3.11
+          path: wheel-artifacts/windows-cuda-3.11
 
-      - name: Download Windows CUDA+HIP wheel (3.12)
+      - name: Download Windows CUDA wheel (3.12)
         uses: actions/download-artifact@v4
         with:
-          name: wheels-windows-cuda-hip-3.12
-          path: wheel-artifacts/windows-cuda-hip-3.12
+          name: wheels-windows-cuda-3.12
+          path: wheel-artifacts/windows-cuda-3.12
 
       - name: Download Windows ARM CUDA abi3 wheel
         uses: actions/download-artifact@v4
@@ -1206,5 +1112,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes "dinkster-kitchen fork release $GITHUB_REF_NAME: Linux x86_64 and aarch64 wheels (CUDA+HIP, CUDA), Windows x64 wheels (CUDA+HIP), a Windows ARM64 CUDA wheel, the pure-Python CPU-only wheel, and a SHA-256 release manifest." \
+            --notes "dinkster-kitchen fork release $GITHUB_REF_NAME: CUDA wheels for Linux x86_64 and aarch64 and Windows x64 and ARM64, the pure-Python CPU-only wheel, and a SHA-256 release manifest." \
             dist/*.whl release-assets/*.json
