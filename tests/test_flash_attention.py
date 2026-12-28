@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -52,6 +54,31 @@ def test_ring_uneven_partitions():
             ck.ring_partial_bf16(q, k, v, 0.125)
         with pytest.raises(ValueError, match="aligned"):
             ck.ring_partial_bf16(q, k, v[..., 1:])
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_ck_restores_partition_weight():
+    # Each partition centers to zero. Only its anchor and length distinguish
+    # the masses, so leaving either out changes the final mixture.
+    q = torch.ones(2, 7, 3, 128, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    q[0, 1].neg_()
+    q[:, 2, ::2].zero_()
+    acc = q.new_empty((2, 7, 3, 128), dtype=torch.float32)
+    mass = q.new_empty((2, 3, 7), dtype=torch.float32)
+    joined = q.new_empty(acc.shape)
+    weights = []
+    for step, (length, key) in enumerate(((1024, -0.125), (1025, 0.0625))):
+        k = q.new_full((2, length, 3, 128), key).transpose(1, 2)
+        v = q.new_full(k.shape, step)
+        part, lse = ck.ring_partial_ck_int8(q, k, v)
+        weights.append(q.float().sum(-1) * key / math.sqrt(128) + math.log(length))
+        torch.testing.assert_close(lse, weights[-1], atol=2e-5, rtol=0)
+        ck.ring_update(acc, mass, part.transpose(1, 2), lse, step, joined if step else None)
+    total = torch.logaddexp(*weights)
+    torch.testing.assert_close(mass, total, atol=2e-5, rtol=0)
+    expected = (weights[1] - total).exp().transpose(1, 2).unsqueeze(-1)
+    torch.testing.assert_close(joined.float(), expected.expand_as(acc), atol=0.003, rtol=0)
 
 
 def _decode_operands(batch=2, capacity=256, kv_heads=2, groups=4, head_dim=128):

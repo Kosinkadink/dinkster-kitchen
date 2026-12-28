@@ -19,7 +19,7 @@ def _ring_inputs(*tensors):
     if device.type != "cuda" or any(t.device != device or t.requires_grad for t in tensors):
         raise ValueError("Ring requires inference tensors on one CUDA device")
     if _hip_backend or not hasattr(_cuda_backend._C, "ring_partial") or torch.cuda.get_device_capability(device) < (8, 0):
-        raise RuntimeError("BF16 Ring requires the Kitchen CUDA extension on SM80 or newer")
+        raise RuntimeError("Ring requires the Kitchen CUDA extension on SM80 or newer")
     return map(_cuda_backend._wrap_for_dlpack, tensors)
 
 
@@ -29,14 +29,31 @@ def ring_partial_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: 
     Uses 1/sqrt(128). Returns BF16 [B,H,Q,128] backed by packed [B,Q,H,128]
     rows and contiguous FP32 natural log-sum-exp [B,H,Q].
     """
+    return _ring_partial(q, k, v, scale, ck_int8=False)
+
+
+def ring_partial_ck_int8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Run CK INT8 over a BF16 Ring partition, with the same layout as ring_partial_bf16.
+
+    Transport stays BF16. Each call quantizes its own keys and values and
+    restores the key anchor in the natural log mass before ring_update.
+    """
+    return _ring_partial(q, k, v, scale, ck_int8=True)
+
+
+def _ring_partial(q, k, v, scale, *, ck_int8):
     b, h, s, d = q.shape
     inputs = _ring_inputs(q, k, v)
     with torch.cuda.device(q.device):
+        scratch = None
+        if ck_int8:
+            size = _cuda_backend._C.ring_ck_bytes(b, h, s, k.size(2))
+            scratch = _cuda_backend._wrap_for_dlpack(q.new_empty((size,), dtype=torch.uint8))
         out = q.new_empty((b, s, h, d))
         lse = q.new_empty((b, h, s), dtype=torch.float32)
         _cuda_backend._C.ring_partial(
             *inputs, _cuda_backend._wrap_for_dlpack(out), _cuda_backend._wrap_for_dlpack(lse),
-            128**-0.5 if scale is None else scale, torch.cuda.current_stream().cuda_stream,
+            128**-0.5 if scale is None else scale, torch.cuda.current_stream().cuda_stream, scratch,
         )
     return out.transpose(1, 2), lse
 
