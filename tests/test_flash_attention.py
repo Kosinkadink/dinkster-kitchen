@@ -50,10 +50,27 @@ def test_ring_uneven_partitions():
         expected = scores.softmax(-1) @ v.float()
         torch.testing.assert_close(acc.transpose(1, 2), expected, atol=0.005, rtol=0.01)
         assert torch.equal(dest[:, ::2], acc.bfloat16()) and not dest[:, 1::2].count_nonzero()
+        whole = ck.attend_bf16(q, k, v)
+        assert whole.transpose(1, 2).is_contiguous()
+        assert torch.equal(whole, ck.ring_partial_bf16(q, k, v)[0])
+        with pytest.raises(ValueError, match="scale"):
+            ck.attend_bf16(q, k, v, math.nextafter(128**-0.5, 1))
         with pytest.raises(ValueError, match="scale"):
             ck.ring_partial_bf16(q, k, v, 0.125)
         with pytest.raises(ValueError, match="aligned"):
             ck.ring_partial_bf16(q, k, v[..., 1:])
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_nonfinite_partition_preserves_previous_rows():
+    acc = torch.full((1, 3, 1, 128), 1.25, device="cuda")
+    mass = torch.full((1, 1, 3), -2.5, device="cuda")
+    part = torch.full_like(acc, torch.nan, dtype=torch.bfloat16)
+    lse = torch.tensor([[[-torch.inf, torch.inf, torch.nan]]], device="cuda")
+    out = torch.empty_like(part)
+    ck.ring_update(acc, mass, part, lse, 1, out)
+    assert (acc == 1.25).all() and (mass == -2.5).all() and (out == 1.25).all()
 
 
 @requires_flash_decode

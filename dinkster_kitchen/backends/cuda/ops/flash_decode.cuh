@@ -43,6 +43,7 @@ __device__ void compute_decode(const DecodeParams& p) {
     const int64_t v_base = batch * p.v_batch_stride + (head / p.h_h_k_ratio) * p.v_head_stride;
     const int64_t o_base = batch * p.o_batch_stride + head * p.o_head_stride;
     const int64_t lse_base = ((split * p.b + batch) * p.h + head) * p.seqlen_q;
+    auto* row_lse = static_cast<float*>(Split ? p.softmax_lseaccum_ptr : p.softmax_lse_ptr);
     const int64_t accum_base = lse_base * D;
     if (first >= last) {
         for (int i = threadIdx.x; i < BM * D; i += Traits::kNThreads) {
@@ -53,7 +54,7 @@ __device__ void compute_decode(const DecodeParams& p) {
             }
         }
         for (int row = row_start + threadIdx.x; row < min(row_start + BM, p.seqlen_q); row += Traits::kNThreads) {
-            static_cast<float*>(Split ? p.softmax_lseaccum_ptr : p.softmax_lse_ptr)[lse_base + row] = -INFINITY;
+            if (row_lse) row_lse[lse_base + row] = -INFINITY;
         }
         return;
     }
@@ -159,11 +160,11 @@ __device__ void compute_decode(const DecodeParams& p) {
         }
     }
     auto rows = logical_divide(coords, Shape<_2>{})(make_coord(0, _), _, 0);
-    if (get<1>(rows(0)) == 0) {
+    if (row_lse && get<1>(rows(0)) == 0) {
         #pragma unroll
         for (int i = 0; i < size(lse); ++i) {
             const int row = row_start + get<0>(rows(i));
-            if (row < p.seqlen_q) static_cast<float*>(Split ? p.softmax_lseaccum_ptr : p.softmax_lse_ptr)[lse_base + row] = lse(i);
+            if (row < p.seqlen_q) row_lse[lse_base + row] = lse(i);
         }
     }
 }

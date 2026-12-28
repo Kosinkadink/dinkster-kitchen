@@ -167,7 +167,7 @@ __global__ void ring_update_kernel(
     const float next = lse[j];
     const float prev = __shfl_sync(0xffffffff, lane == 0 && !first ? acc_lse[j] : -INFINITY, 0);
     const bool add = isfinite(next), keep = isfinite(prev);
-    const float peak = fmaxf(prev, next);
+    const float peak = fmaxf(keep ? prev : -INFINITY, add ? next : -INFINITY);
     const float a = keep ? __expf(prev - peak) : 0.f;
     const float b_weight = add ? __expf(next - peak) : 0.f;
     const float sum = a + b_weight;

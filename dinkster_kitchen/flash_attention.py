@@ -23,13 +23,18 @@ def _ring_inputs(*tensors):
     return map(_cuda_backend._wrap_for_dlpack, tensors)
 
 
+def attend_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Whole noncausal BF16 [B,H,S,128] attention without a Ring LSE allocation."""
+    return _ring_attention(q, k, v, scale, ck_int8=False, partial=False)
+
+
 def ring_partial_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
     """Attend over one noncausal partition of BF16 [B,H,S,128] keys and values.
 
     Uses 1/sqrt(128). Returns BF16 [B,H,Q,128] backed by packed [B,Q,H,128]
     rows and contiguous FP32 natural log-sum-exp [B,H,Q].
     """
-    return _ring_partial(q, k, v, scale, ck_int8=False)
+    return _ring_attention(q, k, v, scale, ck_int8=False, partial=True)
 
 
 def ring_partial_ck_int8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
@@ -38,10 +43,12 @@ def ring_partial_ck_int8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scal
     Transport stays BF16. Each call quantizes its own keys and values and
     restores the key anchor in the natural log mass before ring_update.
     """
-    return _ring_partial(q, k, v, scale, ck_int8=True)
+    return _ring_attention(q, k, v, scale, ck_int8=True, partial=True)
 
 
-def _ring_partial(q, k, v, scale, *, ck_int8):
+def _ring_attention(q, k, v, scale, *, ck_int8, partial):
+    if scale is not None and scale != 128**-0.5:
+        raise ValueError("Ring attention requires the standard 1/sqrt(128) scale")
     b, h, s, d = q.shape
     inputs = _ring_inputs(q, k, v)
     with torch.cuda.device(q.device):
@@ -50,12 +57,14 @@ def _ring_partial(q, k, v, scale, *, ck_int8):
             size = _cuda_backend._C.ring_ck_bytes(b, h, s, k.size(2))
             scratch = _cuda_backend._wrap_for_dlpack(q.new_empty((size,), dtype=torch.uint8))
         out = q.new_empty((b, s, h, d))
-        lse = q.new_empty((b, h, s), dtype=torch.float32)
+        lse = q.new_empty((b, h, s), dtype=torch.float32) if partial else None
         _cuda_backend._C.ring_partial(
-            *inputs, _cuda_backend._wrap_for_dlpack(out), _cuda_backend._wrap_for_dlpack(lse),
-            128**-0.5 if scale is None else scale, torch.cuda.current_stream().cuda_stream, scratch,
+            *inputs, _cuda_backend._wrap_for_dlpack(out),
+            _cuda_backend._wrap_for_dlpack(lse) if partial else None,
+            128**-0.5, torch.cuda.current_stream().cuda_stream, scratch,
         )
-    return out.transpose(1, 2), lse
+    out = out.transpose(1, 2)
+    return (out, lse) if partial else out
 
 
 def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
