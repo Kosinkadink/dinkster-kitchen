@@ -7,16 +7,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from typing import ClassVar
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
 
 import setuptools
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
+
+if sys.version_info < (3, 12):  # noqa: UP036 - direct setup.py builds bypass Requires-Python
+    raise SystemExit("dinkster-kitchen requires Python >=3.12")
 
 # Parse command-line early to check for --no-cuda flag
 # This needs to happen before get_extensions() is called
@@ -742,11 +741,8 @@ def get_cmdclass(has_extensions):
         class ComfyBdistWheel(bdist_wheel):
             def finalize_options(self):
                 super().finalize_options()
-                # Stable ABI on 3.12+ only (nanobind's floor); 3.10/3.11 stay
-                # version-specific. Both CMakeLists build against the limited API
-                # there, so a wheel carrying either or both keeps the abi3 tag and
-                # the HIP backend does not multiply the wheel matrix.
-                if has_extensions and sys.version_info >= (3, 12):
+                # Both native extensions target the Python 3.12 limited API.
+                if has_extensions:
                     self.py_limited_api = "cp312"
 
         cmdclass["bdist_wheel"] = ComfyBdistWheel

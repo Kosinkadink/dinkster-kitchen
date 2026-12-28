@@ -283,10 +283,11 @@ pip install dinkster-kitchen[cublas]
 
 ### Package Variants
 
-- **CUDA wheels**: Linux x86_64 and Windows x64
+- **CUDA wheels**: Linux x86_64 and aarch64, Windows x64 and ARM64
 - **Pure Python wheel**: Any platform, eager and triton backends only
 
-Wheels are built for Python 3.10, 3.11, and 3.12+ (using Stable ABI for 3.12+).
+Each CUDA platform uses one `cp312-abi3` wheel for CPython 3.12 and newer
+with the stable ABI. The `py3-none-any` CPU wheel also requires Python 3.12+.
 
 ### From Source
 
@@ -330,7 +331,7 @@ python setup.py build_ext --debug-build --lineinfo bdist_wheel
 
 ### Requirements
 
-- **Python**: ≥3.10
+- **Python**: >=3.12
 - **PyTorch**: ≥2.7.0
 - **CUDA Runtime** (for CUDA wheels): ≥13.0
   - Pre-built wheels require NVIDIA Driver r580+
