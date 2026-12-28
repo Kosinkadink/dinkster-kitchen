@@ -4929,12 +4929,13 @@ struct RingCkLayout {
 };
 
 static void ring_partial(RingRows q, RingRows k, RingRows v,
-                         nb::ndarray<nb::ndim<4>, nb::c_contig, nb::device::cuda> out, RingLse lse,
+                         nb::ndarray<nb::ndim<4>, nb::c_contig, nb::device::cuda> out, std::optional<RingLse> lse,
                          float scale, uintptr_t stream, std::optional<RingScratch> scratch) {
     const auto b = q.shape(0), h = q.shape(1), s = q.shape(2), n = k.shape(2);
     if (!b || !h || !s || !n || b > 65535 || h > 65535 || s > INT_MAX / 128 / b / h ||
-        n > INT_MAX / 128 / b / h || lse.shape(0) != b || lse.shape(1) != h || lse.shape(2) != s ||
-        v.shape(2) != n || lse.device_id() != q.device_id() || scale != 0.08838834764831845f)
+        n > INT_MAX / 128 / b / h || v.shape(2) != n || scale != 0.08838834764831845f ||
+        (scratch && !lse) || (lse && (lse->shape(0) != b || lse->shape(1) != h || lse->shape(2) != s ||
+                                      lse->device_id() != q.device_id())))
         throw nb::value_error("Invalid Ring dimensions, device or attention scale");
     for (auto t : {q, k, v}) {
         if (t.device_id() != q.device_id() || map_dtype_to_code(t.dtype()) != 2 || t.shape(0) != b ||
@@ -4968,11 +4969,11 @@ static void ring_partial(RingRows q, RingRows k, RingRows v,
         launch_quant_v_int8_kernel(v.data(), vi, vs, b, h, n, 128, layout.padded,
             v.stride(0), v.stride(1), v.stride(2), 2, cuda_stream);
         launch_ring_ck(qi, ki, vi, qs, ks, vs, anchors, q.data(), k.data(), out.data(),
-            lse.data(), b, h, s, n, layout.padded, layout.tile, q.stride(0), q.stride(1),
+            lse->data(), b, h, s, n, layout.padded, layout.tile, q.stride(0), q.stride(1),
             q.stride(2), k.stride(0), k.stride(1), k.stride(2), scale, cuda_stream);
         return;
     }
-    launch_ring_partial(q.data(), k.data(), v.data(), out.data(), lse.data(), b, h, s, n, scale,
+    launch_ring_partial(q.data(), k.data(), v.data(), out.data(), lse ? lse->data() : nullptr, b, h, s, n, scale,
         q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2), reinterpret_cast<cudaStream_t>(stream));
 }
@@ -6138,7 +6139,7 @@ NB_MODULE(_C, m) {
         return RingCkLayout(b, h, s, n).bytes;
     });
     m.def("ring_partial", &ring_partial, nb::arg("q"), nb::arg("k"), nb::arg("v"),
-          nb::arg("out"), nb::arg("lse"), nb::arg("scale"), nb::arg("stream"),
+          nb::arg("out"), nb::arg("lse").none(), nb::arg("scale"), nb::arg("stream"),
           nb::arg("ck_workspace") = nb::none());
     m.def("ring_update", &ring_update);
     m.def("flash_attention_decode", &flash_attention_decode,
