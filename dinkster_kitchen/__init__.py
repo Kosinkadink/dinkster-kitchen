@@ -24,7 +24,7 @@ from .flash_attention import flash_attention_decode
 from .flash_attention import is_available as flash_attention_decode_is_available
 from .flash_attention import flash_attention_decode_gqa, flash_attention_decode_gqa_is_available
 from .flash_attention import flash_attention_decode_step_merge, flash_attention_decode_tree_merge
-from .flash_attention import ring_partial_bf16, ring_update
+from .flash_attention import ring_partial_bf16, ring_partial_ck_int8, ring_update
 from .float_utils import from_blocked, swap_nibbles, to_blocked
 from .gated_delta import deltanet_conv_step, gated_delta_decode_fused
 from .gated_delta import is_available as gated_delta_decode_is_available
@@ -87,6 +87,7 @@ __all__ = [
     "flash_attention_decode_step_merge",
     "flash_attention_decode_tree_merge",
     "ring_partial_bf16",
+    "ring_partial_ck_int8",
     "ring_update",
     "gated_delta_decode_fused",
     "deltanet_conv_step",
