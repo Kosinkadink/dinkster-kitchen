@@ -29,7 +29,10 @@ class PrequantizedInt8Attention:
     """Packed Q/K/V and immutable launch metadata for split INT8 attention.
 
     Instances own only the quantized tensors, their scales, and an optional
-    attention mask. They never retain the floating-point Q, K, or V inputs.
+    attention mask in its active layout: expanded 4D values or a prepared 3D
+    buffer containing key values and tile metadata, or a HIP 5D dense tile
+    buffer. Prepared masks replace the original mask. Instances never retain
+    the floating-point Q, K, or V inputs.
     Create instances with :func:`prequantize_int8_attention` rather than
     constructing them directly.
     """
@@ -52,18 +55,101 @@ def _pad_to_cta_k(length: int, cta_k: int = CTA_K) -> int:
 
 
 def _select_cta_k(
-    kernel_head_dim: int,
-    kv_length: int,
+    q: torch.Tensor,
+    k: torch.Tensor,
     *,
     has_mask: bool,
 ) -> int:
+    kv_length, kernel_head_dim = k.shape[-2:]
     if not has_mask and kernel_head_dim >= 128 and kv_length > 1024:
+        if kernel_head_dim == 256 and 4096 <= kv_length <= 32768:
+            # A short query with few heads leaves most SM80 multiprocessors idle.
+            # Pack K in the 64-key scale groups consumed by the split kernel.
+            batch_heads = q.shape[0] * q.shape[1]
+            rows = q.shape[2]
+            splits = (kv_length + 1023) // 1024
+            if (64 <= rows <= 256 and batch_heads <= 16
+                    and batch_heads * rows * splits * (256 * 2 + 4) <= 32 * 1024**2
+                    and torch.cuda.get_device_capability(k.device) == (8, 0)):
+                return CTA_K
+        # A 128-key tile at D=256 needs 96 KiB for Q, K and V.
+        if kernel_head_dim == 256 and _cuda_backend._max_dynamic_shared_memory_per_block(k) < 96 * 1024:
+            return CTA_K
         return LARGE_CTA_K
     return CTA_K
 
 
-def is_available(device: torch.device | int | None = None) -> bool:
+def _prepare_attn_mask(
+    attn_mask: torch.Tensor | None,
+    attention_scale: float,
+    *,
+    fuse_short_key_mask: bool = False,
+    fuse_short_dense_mask: bool = False,
+) -> torch.Tensor | None:
+    """Prepare masks for the native tile layout or let a short fused call do it."""
+    if (
+        fuse_short_dense_mask
+        and _hip_backend is not None
+        and _hip_backend._sage_can_fuse_dense_mask(attn_mask)
+    ):
+        return attn_mask
+    if (
+        fuse_short_key_mask
+        and _hip_backend is not None
+        and attn_mask is not None
+        and attn_mask.shape[2] <= 256
+        and 64 < attn_mask.shape[3] <= 2048
+        and (attn_mask.stride(2) == 0 or attn_mask.shape[2] == 1)
+    ):
+        return attn_mask
+    # HIP retains native 16-bit dense biases in their original domain; FP32
+    # biases use the base-two softmax domain. Boolean masks pack one bit per pair.
+    # Its floating-score path also supports nonpositive scales.
+    # CUDA's prepared layout is limited to broadcast masks and positive scales.
+    # Paired HIP measurements: benchmarks/hip_mask_overhead.py.
+    if (
+        attn_mask is None
+        or attn_mask.shape[-1] <= (64 if _hip_backend is not None else 1024)
+        or (_hip_backend is None and attn_mask.stride(2) != 0)
+        or (_hip_backend is None and attention_scale <= 0)
+    ):
+        return attn_mask
+    mask_batch = 1 if attn_mask.stride(0) == 0 else attn_mask.shape[0]
+    mask_heads = 1 if attn_mask.stride(1) == 0 else attn_mask.shape[1]
+    if _hip_backend is not None and attn_mask.stride(2) != 0 and attn_mask.shape[2] > 1:
+        compact_mask = attn_mask[:mask_batch, :mask_heads]
+        packed = _hip_backend._sage_dense_mask_buffer(attn_mask)
+        _hip_backend._C.sage_prepare_dense_mask(
+            _hip_backend._dl(compact_mask),
+            _hip_backend._dl(packed),
+            torch.cuda.current_stream(attn_mask.device).cuda_stream,
+        )
+        return packed
+    compact_mask = attn_mask[:mask_batch, :mask_heads, :1, :]
+    # HIP retains its 64-key schedule and has its own prepared-mask layout.
+    tile_k = _hip_backend._SAGE_CTA_K if _hip_backend is not None else LARGE_CTA_K
+    backend = _hip_backend if _hip_backend is not None else _cuda_backend
+    wrap = backend._dl if _hip_backend is not None else backend._wrap_for_dlpack
+    tiles = (attn_mask.shape[-1] + tile_k - 1) // tile_k
+    # Align each packed row for vector loads in the attention kernel.
+    packed_width = ((tiles * (tile_k + 1) + 3) // 4) * 4
+    packed = torch.empty(
+        (mask_batch, mask_heads, packed_width),
+        dtype=torch.float32,
+        device=attn_mask.device,
+    )
+    backend._C.sage_prepare_key_mask(
+        wrap(compact_mask),
+        wrap(packed),
+        torch.cuda.current_stream(attn_mask.device).cuda_stream,
+    )
+    return packed
+
+
+def is_available(device: torch.device | None = None) -> bool:
     """Return whether the compiled INT8 attention kernel supports this GPU."""
+    if device is not None and device.type != "cuda":
+        return False
     if not torch.cuda.is_available():
         return False
     if _hip_backend is not None:
@@ -159,7 +245,18 @@ def _int8_attention_cuda(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
+    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+        # The unmasked CUDA softmax finds a maximum before scaling the logits.
+        # Negate Q so the equivalent scale on the quantized scores is positive.
+        q = -q
+        attention_scale = -attention_scale
 
+    attn_mask = _prepare_attn_mask(
+        attn_mask,
+        attention_scale,
+        fuse_short_key_mask=kernel_head_dim <= 128,
+        fuse_short_dense_mask=kernel_head_dim <= 128,
+    )
     if _hip_backend is not None:
         output = _hip_backend.sage_int8_sdpa(
             q,
@@ -174,11 +271,39 @@ def _int8_attention_cuda(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        kernel_head_dim,
-        kv_length,
-        has_mask=attn_mask is not None,
+        q, k,
+        has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)
+    # GTX dense and decode epilogues can widen the rounded result on store.
+    expanded = (q.dtype == torch.float32 and getattr(_cuda_backend._C, "sage_sdpa_fp32_output", False)
+                and _cuda_backend._cuda_device_is_nvidia_16_series(q.get_device()))
+    output_dtype = torch.bfloat16 if q.dtype == torch.float32 and not expanded else q.dtype
+    output = torch.empty(
+        batch, q_heads, q_length, kernel_head_dim, dtype=output_dtype, device=q.device
+    )
+
+    if hasattr(_cuda_backend._C, "sage_sdpa_workspace"):
+        # All three INT8 arrays end on head-width boundaries. The remaining
+        # four arrays store 32-bit scales and anchor indices.
+        key_tiles = padded_k_length // cta_k
+        query_scales = batch * q_heads * ((q_length + 127) // 128) * (64 if kernel_head_dim == 256 else 32)
+        key_scales = batch * kv_heads * key_tiles * 4
+        channels = batch * kv_heads * kernel_head_dim
+        nbytes = (q.numel() + k.numel() + channels * padded_k_length
+                  + 4 * (query_scales + key_scales + channels + batch * kv_heads))
+        if expanded:
+            nbytes += 2 * q.numel()  # fallback staging for other masks, strides or memory pressure
+        scratch = torch.empty(nbytes, device=q.device, dtype=torch.uint8)
+        wrap = _cuda_backend._wrap_for_dlpack
+        _cuda_backend._C.sage_sdpa_workspace(
+            wrap(q), wrap(k), wrap(v), wrap(output), wrap(scratch), attention_scale,
+            DTYPE_TO_CODE[q.dtype], DTYPE_TO_CODE[output_dtype], torch.cuda.current_stream(q.device).cuda_stream,
+            wrap(attn_mask) if attn_mask is not None else None, cta_k,
+        )
+        output = output[..., :original_head_dim]
+        return output.float() if q.dtype == torch.float32 else output
+
     q_int8 = torch.empty(q.shape, dtype=torch.int8, device=q.device)
     k_int8 = torch.empty(k.shape, dtype=torch.int8, device=k.device)
     q_scales_per_block = 64 if kernel_head_dim == 256 else 32
@@ -204,56 +329,31 @@ def _int8_attention_cuda(
     )
     v_scale = torch.empty(batch * kv_heads * kernel_head_dim, dtype=torch.float32, device=q.device)
 
-    output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
-    output = torch.empty(
-        batch, q_heads, q_length, kernel_head_dim, dtype=output_dtype, device=q.device
-    )
-
     anchor_indices = torch.empty(
         batch, kv_heads, dtype=torch.int32, device=q.device
     )
     anchor_indices_ptr = anchor_indices.data_ptr()
 
     stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
-    if attn_mask is None:
-        _cuda_backend._C.sage_sdpa(
-            _cuda_backend._wrap_for_dlpack(q),
-            _cuda_backend._wrap_for_dlpack(k),
-            _cuda_backend._wrap_for_dlpack(v),
-            _cuda_backend._wrap_for_dlpack(output),
-            _cuda_backend._wrap_for_dlpack(q_int8),
-            _cuda_backend._wrap_for_dlpack(q_scale),
-            _cuda_backend._wrap_for_dlpack(k_int8),
-            _cuda_backend._wrap_for_dlpack(k_scale),
-            _cuda_backend._wrap_for_dlpack(v_int8),
-            _cuda_backend._wrap_for_dlpack(v_scale),
-            attention_scale,
-            DTYPE_TO_CODE[q.dtype],
-            DTYPE_TO_CODE[output_dtype],
-            stream_ptr,
-            anchor_indices_ptr,
-            cta_k=cta_k,
-        )
-    else:
-        _cuda_backend._C.sage_sdpa(
-            _cuda_backend._wrap_for_dlpack(q),
-            _cuda_backend._wrap_for_dlpack(k),
-            _cuda_backend._wrap_for_dlpack(v),
-            _cuda_backend._wrap_for_dlpack(output),
-            _cuda_backend._wrap_for_dlpack(q_int8),
-            _cuda_backend._wrap_for_dlpack(q_scale),
-            _cuda_backend._wrap_for_dlpack(k_int8),
-            _cuda_backend._wrap_for_dlpack(k_scale),
-            _cuda_backend._wrap_for_dlpack(v_int8),
-            _cuda_backend._wrap_for_dlpack(v_scale),
-            attention_scale,
-            DTYPE_TO_CODE[q.dtype],
-            DTYPE_TO_CODE[output_dtype],
-            stream_ptr,
-            anchor_indices_ptr,
-            _cuda_backend._wrap_for_dlpack(attn_mask),
-            cta_k=cta_k,
-        )
+    _cuda_backend._C.sage_sdpa(
+        _cuda_backend._wrap_for_dlpack(q),
+        _cuda_backend._wrap_for_dlpack(k),
+        _cuda_backend._wrap_for_dlpack(v),
+        _cuda_backend._wrap_for_dlpack(output),
+        _cuda_backend._wrap_for_dlpack(q_int8),
+        _cuda_backend._wrap_for_dlpack(q_scale),
+        _cuda_backend._wrap_for_dlpack(k_int8),
+        _cuda_backend._wrap_for_dlpack(k_scale),
+        _cuda_backend._wrap_for_dlpack(v_int8),
+        _cuda_backend._wrap_for_dlpack(v_scale),
+        attention_scale,
+        DTYPE_TO_CODE[q.dtype],
+        DTYPE_TO_CODE[output_dtype],
+        stream_ptr,
+        anchor_indices_ptr,
+        _cuda_backend._wrap_for_dlpack(attn_mask) if attn_mask is not None else None,
+        cta_k,
+    )
 
     output = output[..., :original_head_dim]
     return output.float() if q.dtype == torch.float32 else output
@@ -271,7 +371,9 @@ def prequantize_int8_attention(
 
     The returned object does not retain the floating-point inputs, so model
     code can delete those tensors before calling
-    :func:`int8_attention_from_prequantized`. Quantization and consumption use
+    :func:`int8_attention_from_prequantized`. Optimized key masks are prepared
+    as part of this snapshot; recreate it after changing the mask.
+    Quantization and consumption use
     the current CUDA stream and preserve normal PyTorch stream ordering; no
     host synchronization is introduced.
 
@@ -298,7 +400,13 @@ def prequantize_int8_attention(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
+    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+        # The unmasked CUDA softmax finds a maximum before scaling the logits.
+        # Negate Q so the equivalent scale on the quantized scores is positive.
+        q = -q
+        attention_scale = -attention_scale
 
+    attn_mask = _prepare_attn_mask(attn_mask, attention_scale)
     if _hip_backend is not None:
         # The packed V row width follows this cta_k, so the value that packed the
         # buffers is the one that has to come back to attend over them. Taking the
@@ -324,9 +432,8 @@ def prequantize_int8_attention(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        kernel_head_dim,
-        kv_length,
-        has_mask=attn_mask is not None,
+        q, k,
+        has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)
     q_int8 = torch.empty(q.shape, dtype=torch.int8, device=q.device)
@@ -456,7 +563,7 @@ def int8_attention_from_prequantized(
     )
 
     stream_ptr = torch.cuda.current_stream(quantized.q.device).cuda_stream
-    arguments = (
+    _cuda_backend._C.sage_sdpa_prequantized(
         _cuda_backend._wrap_for_dlpack(quantized.q),
         _cuda_backend._wrap_for_dlpack(quantized.k),
         _cuda_backend._wrap_for_dlpack(quantized.v),
@@ -468,14 +575,12 @@ def int8_attention_from_prequantized(
         quantized.attention_scale,
         DTYPE_TO_CODE[output_dtype],
         stream_ptr,
+        (
+            _cuda_backend._wrap_for_dlpack(quantized.attn_mask)
+            if quantized.attn_mask is not None
+            else None
+        ),
     )
-    if quantized.attn_mask is None:
-        _cuda_backend._C.sage_sdpa_prequantized(*arguments)
-    else:
-        _cuda_backend._C.sage_sdpa_prequantized(
-            *arguments,
-            _cuda_backend._wrap_for_dlpack(quantized.attn_mask),
-        )
 
     output = output[..., : quantized.original_head_dim]
     return output.float() if quantized.input_dtype == torch.float32 else output
