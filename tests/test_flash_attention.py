@@ -63,6 +63,33 @@ def test_ring_uneven_partitions():
 
 @requires_flash_decode
 @pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_update_overlapping_rows():
+    acc = torch.zeros(2, 7, 3, 128, device="cuda")
+    mass = torch.zeros(2, 3, 7, device="cuda")
+    lse = torch.ones_like(mass)
+    storage = torch.ones(2, 14, 3, 128, dtype=torch.bfloat16, device="cuda")
+    part = storage[:, ::2]
+    dest = torch.empty_like(part)
+    for out in (
+        dest[:, :1].expand_as(part),
+        dest[:1].expand_as(part),
+        dest.as_strided(part.shape, (7 * 384, 383, 128, 1)),
+        dest.as_strided(part.shape, (384, 384, 128, 1)),
+        storage[:, 2:9],
+        storage.as_strided(part.shape, part.stride(), storage_offset=1),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            ck.ring_update(acc, mass, part, lse, 0, out)
+        assert not acc.count_nonzero() and not mass.count_nonzero()
+
+    for source in (part, part[:1, :1].expand_as(part)):
+        dest = storage[:, 1::2].zero_()
+        ck.ring_update(acc, mass, source, lse, 0, dest)
+        assert torch.equal(dest, part) and torch.equal(mass, lse)
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
 def test_ring_nonfinite_partition_preserves_previous_rows():
     acc = torch.full((1, 3, 1, 128), 1.25, device="cuda")
     mass = torch.full((1, 1, 3), -2.5, device="cuda")
