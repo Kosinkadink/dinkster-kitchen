@@ -3062,6 +3062,12 @@ extern "C" {
         int output_dtype_code,
         cudaStream_t stream);
 
+    void launch_ring_partial(const void*, const void*, const void*, void*, float*,
+        int, int, int, int, float, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, cudaStream_t);
+    void launch_ring_update(float*, float*, const void*, const float*, void*,
+        int, int, int, bool, int64_t, int64_t, int64_t, int64_t, cudaStream_t);
+
     void launch_flash_decode(
         const void* q, const void* k, const void* v, const int* kv_lengths,
         void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
@@ -4891,6 +4897,52 @@ void dequantize_int8_convrot_weight(
         stream);
 }
 
+using RingRows = nb::ndarray<nb::ndim<4>, nb::device::cuda>;
+using RingLse = nb::ndarray<float, nb::ndim<3>, nb::c_contig, nb::device::cuda>;
+
+static void ring_partial(RingRows q, RingRows k, RingRows v,
+                         nb::ndarray<nb::ndim<4>, nb::c_contig, nb::device::cuda> out, RingLse lse,
+                         float scale, uintptr_t stream) {
+    const auto b = q.shape(0), h = q.shape(1), s = q.shape(2), n = k.shape(2);
+    if (!b || !h || !s || !n || b > 65535 || h > 65535 || s > INT_MAX / 128 / b / h ||
+        n > INT_MAX / 128 / b / h || lse.shape(0) != b || lse.shape(1) != h || lse.shape(2) != s ||
+        v.shape(2) != n || lse.device_id() != q.device_id() || scale != 0.08838834764831845f)
+        throw nb::value_error("Invalid Ring dimensions, device or attention scale");
+    for (auto t : {q, k, v}) {
+        if (t.device_id() != q.device_id() || map_dtype_to_code(t.dtype()) != 2 || t.shape(0) != b ||
+            t.shape(1) != h || t.shape(3) != 128 ||
+            t.stride(3) != 1 || reinterpret_cast<uintptr_t>(t.data()) % 16)
+            throw nb::value_error("Ring requires aligned CUDA BF16 [B,H,S,128] inputs");
+        for (int i = 0; i < 3; ++i)
+            if (t.shape(i) > 1 && t.stride(i) % 8) throw nb::value_error("Unaligned Ring rows");
+    }
+    if (out.device_id() != q.device_id() || map_dtype_to_code(out.dtype()) != 2 ||
+        out.shape(0) != b || out.shape(1) != s || out.shape(2) != h || out.shape(3) != 128)
+        throw nb::value_error("Invalid Ring output");
+    launch_ring_partial(q.data(), k.data(), v.data(), out.data(), lse.data(), b, h, s, n, scale,
+        q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2), reinterpret_cast<cudaStream_t>(stream));
+}
+
+static void ring_update(nb::ndarray<float, nb::ndim<4>, nb::c_contig, nb::device::cuda> acc,
+                        RingLse acc_lse, RingRows part, RingLse lse, int step, RingRows out,
+                        bool write, uintptr_t stream) {
+    const auto b = acc.shape(0), s = acc.shape(1), h = acc.shape(2);
+    if (!b || !s || !h || acc.shape(3) != 128 || s > INT_MAX / 128 / b / h || step < 0)
+        throw nb::value_error("Invalid Ring accumulator or step");
+    for (auto t : {acc_lse, lse})
+        if (t.device_id() != acc.device_id() || t.shape(0) != b || t.shape(1) != h || t.shape(2) != s)
+            throw nb::value_error("Ring LSE must be contiguous FP32 [B,H,S]");
+    for (auto t : {part, out})
+        if (t.device_id() != acc.device_id() || map_dtype_to_code(t.dtype()) != 2 ||
+            t.shape(0) != b || t.shape(1) != s || t.shape(2) != h || t.shape(3) != 128 ||
+            t.stride(3) != 1 || (h > 1 && t.stride(2) != 128))
+            throw nb::value_error("Ring requires BF16 [B,S,H,128] rows with packed heads");
+    launch_ring_update(acc.data(), acc_lse.data(), part.data(), lse.data(), write ? out.data() : nullptr,
+        b, s, h, step == 0, part.stride(0), part.stride(1), out.stride(0), out.stride(1),
+        reinterpret_cast<cudaStream_t>(stream));
+}
+
 void flash_attention_decode(
     nb::ndarray<nb::ndim<3>, nb::device::cuda> q,
     nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
@@ -6029,6 +6081,8 @@ NB_MODULE(_C, m) {
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"), nb::arg("workspace"), nb::arg("order"),
           nb::arg("block_len"), nb::arg("scale"), nb::arg("stream_ptr"));
 
+    m.def("ring_partial", &ring_partial);
+    m.def("ring_update", &ring_update);
     m.def("flash_attention_decode", &flash_attention_decode,
           "Flash Attention decode over a fixed-capacity variable-length KV cache",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
