@@ -24,6 +24,16 @@ class TestBackendSystem:
         assert backends["eager"]["available"] is True
         assert "capabilities" in backends["eager"]
 
+    def test_eager_sol_prefix_and_spark_dispatch(self):
+        q = torch.zeros(1, 1, 1, 128)
+        k = torch.zeros(1, 320, 1, 128)
+        v = (torch.arange(320) // 64).view(1, 320, 1, 1).expand_as(k).float()
+        # Uniform scores and no pooled tail: only the three exact blocks 2, 3, 4 contribute.
+        out = ck.sol_attn(q, k, v, q_offset=192, tail=False, key_order_from=None)
+        torch.testing.assert_close(out, torch.full_like(q, 3.0))
+        with pytest.raises(NoCapableBackendError, match="key_order_from"):
+            ck.sol_attn(k, k, v, topk_ratio=0.25, key_order_from=0)
+
     def test_backend_priority(self):
         import dinkster_kitchen as ck
 

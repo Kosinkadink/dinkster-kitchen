@@ -17,6 +17,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <tuple>
 
 #include "cublaslt_runtime.h"
+#include "group_norm_config.h"
 #include "input_act_codes.h"
 
 namespace nb = nanobind;
@@ -188,17 +190,23 @@ extern "C" {
         int64_t sb, int64_t sh, int64_t sn,
         int input_dtype_code, cudaStream_t stream);
 
-    void launch_sage_attn_kernel(
+    void launch_sage_expand_bf16(const void*, float*, size_t, cudaStream_t);
+    bool launch_sage_attn_kernel(
         const void* q, const void* k, const void* v, void* o,
         const void* q_scale, const void* k_scale, const void* v_scale,
         const void* mask, int64_t mask_stride_b, int64_t mask_stride_h,
         int64_t mask_stride_q, int64_t mask_stride_k, int mask_dtype_code,
         int cta_k, int B, int Lq, int Lk, int H_q, int H_kv, int D,
-        int q_st_bz, int q_st_n, int q_st_h,
-        int k_st_bz, int k_st_n, int k_st_h,
-        int v_st_bz, int v_st_h, int v_st_d,
-        int o_st_bz, int o_st_n, int o_st_h,
-        float sm_scale, int output_dtype_code, cudaStream_t stream);
+        int64_t q_st_bz, int q_st_n, int64_t q_st_h,
+        int64_t k_st_bz, int k_st_n, int64_t k_st_h,
+        int64_t v_st_bz, int64_t v_st_h, int v_st_d,
+        int64_t o_st_bz, int o_st_n, int64_t o_st_h,
+        float sm_scale, int output_dtype_code, cudaStream_t stream, const float *mask_tile_bias = nullptr, float *expanded_output = nullptr);
+
+    void launch_sage_prepare_key_mask(
+        const void *mask, float *packed, int batch, int heads, int length,
+        int64_t stride_b, int64_t stride_h, int64_t stride_k,
+        int dtype_code, cudaStream_t stream);
 
     // SVDQuant W4A4 — see ops/quantize_svdquant_w4a4.cu
     void launch_svdquant_quantize_w4a4_kernel(
@@ -261,46 +269,88 @@ extern "C" {
         int causal_t, int causal_h, int causal_w,
         float scale, int dtype_code, cudaStream_t stream);
 
+    // Window attention over stacked key planes - see ops/na3d.cu.
+    void launch_window_attention_kernel(
+        const void* q, const void* k, const void* v, void* out,
+        int batch, int tq, int tk, int h_size, int w_size, int num_heads, int kv_heads, int head_dim,
+        const int* kh, const int* kw, int n_windows, int temporal_window, int clamp,
+        float scale, int dtype_code, cudaStream_t stream);
+
     // Sol-Attn sparse attention — see sage_attention/sol_attn.cu.
     extern const char* const sol_attn_plan_names[];   // null-terminated
-    int sol_attn_plan(int batch, int seq_len, int num_heads, int n_tok, int64_t* out, int cap);
+    int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok,
+                      int64_t* out, int cap);
     void sol_producer_begin(void* workspace, int batch, int seq_len,
                             int num_heads, int n_tok, cudaStream_t stream);
     void sol_producer_chunk(
         void* workspace, const void* qkv, const void* fab,
         const void* qw, const void* kw, const void* kmean, const void* vscale,
-        const void* blen, float rope_eps, int rot_dim, int t0, int M,
-        int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream);
+        const void* blen, float rope_eps, int rot_dim, bool split_half, int t0, int M,
+        int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream, void* staging);
+    void sol_attn_reorder(void* workspace, const void* staging, const void* order,
+                          const void* kmean, const void* vscale,
+                          int batch, int seq_len, int num_heads, cudaStream_t stream,
+                          const void* vfac, int vfac_rows);
+    void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
+                            void* feat, int batch, int seq_len, int num_heads,
+                            int b0, int nblocks, cudaStream_t stream);
+    // Its row-order planner - see sage_attention/sol_key_order.cu.
+    void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8, int64_t k_head,
+                       int64_t k_row, int nk, const void* kmean, int bh, int head_dim, void* scratch,
+                       void* dir8, void* dsc, void* doff, cudaStream_t stream);
+    void sol_group_top(const void* feat, const void* src, void* dst, void* scratch, int bh, int n, int size,
+                       int total, int levels, cudaStream_t stream);
+    void sol_group_leaves(const void* feat, const void* perm, void* order, int bh, int n, int size, int total,
+                          int T, int start, bool stored, cudaStream_t stream);
     void launch_sol_attn_core(
         void* workspace, void* out, const void* vscale, void* kmean_next, void* vamax_out,
         const void* blen, int tail,
         int batch, int seq_len, int num_heads,
-        float tau, float scale, const void* ext_threshold,
+        float tau, float scale,
         int sink_start, int sink_end, int sink_q_start, int sink_q_end,
-        int n_tok, cudaStream_t stream);
+        int n_tok, cudaStream_t stream, const void* order, int topk_count);
     void launch_sol_attn(
         const void* q, const void* k, const void* v, void* out, void* workspace,
-        int batch, int seq_len, int num_heads, int head_dim, int elem,
+        int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
         float tau, float scale, const void* key_bias,
-        const void* ext_threshold, const void* blen, int tail,
-        int sink_start, int sink_end, int sink_q_start, int sink_q_end,
+        const void* blen, int tail, int route,
+        int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
         int64_t qs_b, int64_t qs_t, int64_t qs_h,
         int64_t ks_b, int64_t ks_t, int64_t ks_h,
         int64_t vs_b, int64_t vs_t, int64_t vs_h,
-        int n_tok, cudaStream_t stream);
+        int n_tok, cudaStream_t stream, const void* order, int topk_count);
+    // The same entries at the other head widths: CMake builds the Sol-Attn sources once per width and
+    // writes the list, SOL_WIDTHS(X, name) = X(64, name) ..., to this header.
+#include "sol_attn_widths.h"
+#define SOL_DECLARE(hd, name) decltype(name) name##_hd##hd;
+    SOL_WIDTHS(SOL_DECLARE, sol_attn_plan)
+    SOL_WIDTHS(SOL_DECLARE, sol_producer_begin)
+    SOL_WIDTHS(SOL_DECLARE, sol_producer_chunk)
+    SOL_WIDTHS(SOL_DECLARE, sol_attn_reorder)
+    SOL_WIDTHS(SOL_DECLARE, sol_group_features)
+    SOL_WIDTHS(SOL_DECLARE, launch_sol_attn_core)
+    SOL_WIDTHS(SOL_DECLARE, launch_sol_attn)
+#undef SOL_DECLARE
 
     // fp16-accumulate NDHWC conv3d with fused bias/residual — see ops/cutlass_conv3d_fp16.cu.
     // resid is a full NZPQK tensor (resid_full) or a K-vector broadcast to every row.
     bool launch_cutlass_fp16_conv3d(
         const void* x, const void* w, const void* bias, const void* resid, bool resid_full, void* out,
         int N, int D, int H, int W, int C, int K, int T, int R, int S, int Z, int P, int Q,
-        int sd, int sh, int sw, int config, cudaStream_t stream);
+        int sd, int sh, int sw, int config,
+        int xs_w, int xs_h, int xs_d, int xs_n, int os_w, int os_h, int os_d, int os_n,
+        cudaStream_t stream);
 
     // Per-frame GroupNorm + SiLU + causal conv padding in NDHWC — see ops/group_norm_pad3d.cu.
+    // stats_in: per-frame (mean, rstd) float2 from launch_group_norm_stats3d, or nullptr.
     void launch_group_norm_silu_pad3d(
-        const void* x, const void* gamma, const void* beta, void* out, void* workspace,
+        const void* x, const void* gamma, const void* beta, void* out, void* workspace, const void* stats_in,
         int B, int C, int T, int H, int W, int G, float eps,
-        int left, int right, int top, int bottom, int front, bool silu,
+        int left, int right, int top, int bottom, int front, bool silu, bool zero_pad, int64_t row_stride,
+        int dtype_code, cudaStream_t stream);
+    void launch_group_norm_stats3d(
+        const void* x, void* workspace, void* stats,
+        int B, int C, int T, int H, int W, int G, float eps, int64_t row_stride,
         int dtype_code, cudaStream_t stream);
 
     // Fused AdaLN — see ops/adaln.cu. subtract_mean selects LayerNorm (true)
@@ -1026,6 +1076,106 @@ void sage_sdpa_quantize(
     }
 }
 
+// Internal packed key masks are contiguous [mask_batch, mask_heads, width].
+// Singleton batch/head dimensions are broadcast by the attention launcher.
+void validate_prepared_key_mask(
+    const nb::ndarray<nb::device::cuda> &packed, int B, int H, int Lk)
+{
+    const int width = ((((Lk + 127) / 128) * 129 + 3) / 4) * 4;
+    if (packed.ndim() != 3 ||
+        (packed.shape(0) != 1 && packed.shape(0) != B) ||
+        (packed.shape(1) != 1 && packed.shape(1) != H) || packed.shape(2) != width ||
+        packed.dtype() != nb::dtype<float>() || packed.stride(2) != 1 ||
+        reinterpret_cast<uintptr_t>(packed.data()) % 8 != 0 ||
+        (packed.shape(1) > 1 && packed.stride(1) != width) ||
+        (packed.shape(0) > 1 && packed.stride(0) != packed.shape(1) * width)) {
+        throw std::runtime_error("sage_sdpa: incompatible prepared key mask");
+    }
+}
+
+void sage_prepare_key_mask(
+    nb::ndarray<nb::device::cuda> mask,
+    nb::ndarray<nb::device::cuda> packed, uintptr_t stream_ptr)
+{
+    if (mask.ndim() != 4 || mask.shape(2) != 1 || mask.shape(3) == 0 ||
+        mask.device_id() != packed.device_id()) {
+        throw std::runtime_error("sage_prepare_key_mask: expected [B,H,1,K] on the output device");
+    }
+    validate_prepared_key_mask(packed, mask.shape(0), mask.shape(1), mask.shape(3));
+    if (packed.shape(0) != mask.shape(0) || packed.shape(1) != mask.shape(1)) {
+        throw std::runtime_error("sage_prepare_key_mask: output batch/head dimensions must match");
+    }
+    const int dtype_code = mask.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bool
+        ? 3 : map_dtype_to_code(mask.dtype());
+    launch_sage_prepare_key_mask(
+        mask.data(), static_cast<float *>(packed.data()),
+        mask.shape(0), mask.shape(1), mask.shape(3),
+        mask.stride(0), mask.stride(1), mask.stride(3), dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+struct SageAttentionMask {
+    const void *data = nullptr;
+    int64_t stride_b = 0;
+    int64_t stride_h = 0;
+    int64_t stride_q = 0;
+    int64_t stride_k = 0;
+    int dtype_code = -1;
+    const float *tile_bias = nullptr;
+};
+
+SageAttentionMask parse_sage_attention_mask(
+    const std::optional<nb::ndarray<nb::device::cuda>> &attn_mask,
+    int B, int H, int Lq, int Lk, int D, int cta_k, int device_id)
+{
+    if (cta_k != 64 && cta_k != 128) {
+        throw std::runtime_error("sage_sdpa: cta_k must be 64 or 128");
+    }
+    if (cta_k == 128 && (D == 64 || (attn_mask.has_value() && attn_mask->ndim() != 3))) {
+        throw std::runtime_error(
+            "sage_sdpa: cta_k 128 requires unmasked head_dim 128/256 or a prepared key mask");
+    }
+    SageAttentionMask result;
+    if (!attn_mask.has_value()) {
+        return result;
+    }
+    const auto &mask = attn_mask.value();
+    if (mask.device_id() != device_id) {
+        throw std::runtime_error("sage_sdpa: attention mask must be on the input device");
+    }
+    // The frontend expands ordinary masks to 4D; only prepared buffers are 3D.
+    if (mask.ndim() == 3) {
+        if (D != 256 && D != cta_k) {
+            throw std::runtime_error("sage_sdpa: incompatible head dimension or tile size for prepared mask");
+        }
+        validate_prepared_key_mask(mask, B, H, Lk);
+        result.data = mask.data();
+        result.stride_b = mask.shape(0) == 1 ? 0 : mask.stride(0);
+        result.stride_h = mask.shape(1) == 1 ? 0 : mask.stride(1);
+        result.stride_k = 1;
+        result.dtype_code = 0;
+        result.tile_bias = static_cast<const float *>(mask.data()) + ((Lk + 127) / 128) * 128;
+    } else {
+        if (mask.ndim() != 4 || mask.shape(0) != B || mask.shape(1) != H ||
+            mask.shape(2) != Lq || mask.shape(3) != Lk) {
+            throw std::runtime_error(
+                "sage_sdpa: attention mask must be expanded to [B,H_q,Lq,Lk]");
+        }
+        result.dtype_code = mask.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bool
+            ? 3 : map_dtype_to_code(mask.dtype());
+        if (result.dtype_code < 0 || result.dtype_code > 3) {
+            throw std::runtime_error(
+                "sage_sdpa: attention mask must be bool, float16, bfloat16, or float32");
+        }
+        result.data = mask.data();
+        result.stride_b = mask.stride(0);
+        result.stride_h = mask.stride(1);
+        result.stride_q = mask.stride(2);
+        result.stride_k = mask.stride(3);
+    }
+    return result;
+}
+
 // Attention half of the split INT8 SDPA API.  The input tensors use the exact
 // packed layouts produced by sage_sdpa_quantize; no floating-point Q/K/V
 // tensor is retained or reconstructed.
@@ -1041,15 +1191,12 @@ void sage_sdpa_prequantized(
     float sm_scale,
     int output_dtype_code,
     uintptr_t stream_ptr,
-    std::optional<nb::ndarray<nb::device::cuda>> attn_mask = std::nullopt)
+    std::optional<nb::ndarray<nb::device::cuda>> attn_mask)
 {
     if (q_int8.ndim() != 4 || k_int8.ndim() != 4 ||
         v_int8.ndim() != 2 || o.ndim() != 4) {
         throw std::runtime_error(
             "sage_sdpa_prequantized: q/k/o must be 4D and packed v must be 2D");
-    }
-    if (cta_k != 64 && cta_k != 128) {
-        throw std::runtime_error("sage_sdpa_prequantized: cta_k must be 64 or 128");
     }
     if (output_dtype_code != 1 && output_dtype_code != 2) {
         throw std::runtime_error(
@@ -1062,12 +1209,9 @@ void sage_sdpa_prequantized(
     const int D = static_cast<int>(q_int8.shape(3));
     const int H_kv = static_cast<int>(k_int8.shape(1));
     const int Lk = static_cast<int>(k_int8.shape(2));
+    const auto mask = parse_sage_attention_mask(
+        attn_mask, B, H_q, Lq, Lk, D, cta_k, q_int8.device_id());
     const int padded_Lk = ((Lk + cta_k - 1) / cta_k) * cta_k;
-
-    if (cta_k == 128 && (D == 64 || attn_mask.has_value())) {
-        throw std::runtime_error(
-            "sage_sdpa_prequantized: cta_k 128 requires unmasked head_dim 128 or 256");
-    }
 
     if (k_int8.shape(0) != B || k_int8.shape(3) != D ||
         o.shape(0) != B || o.shape(1) != H_q || o.shape(2) != Lq ||
@@ -1088,68 +1232,32 @@ void sage_sdpa_prequantized(
             "sage_sdpa_prequantized: quantized tensors and output must be contiguous");
     }
 
-    const void *mask_ptr = nullptr;
-    int64_t mask_stride_b = 0;
-    int64_t mask_stride_h = 0;
-    int64_t mask_stride_q = 0;
-    int64_t mask_stride_k = 0;
-    int mask_dtype_code = -1;
-    if (attn_mask.has_value()) {
-        const auto &mask = attn_mask.value();
-        if (mask.ndim() != 4 || mask.shape(0) != B || mask.shape(1) != H_q ||
-            mask.shape(2) != Lq || mask.shape(3) != Lk) {
-            throw std::runtime_error(
-                "sage_sdpa_prequantized: attention mask must be expanded to [B,H_q,Lq,Lk]");
-        }
-        if (mask.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bool) {
-            mask_dtype_code = 3;
-        } else {
-            mask_dtype_code = map_dtype_to_code(mask.dtype());
-        }
-        if (mask_dtype_code < 0 || mask_dtype_code > 3) {
-            throw std::runtime_error(
-                "sage_sdpa_prequantized: attention mask must be bool, float16, bfloat16, or float32");
-        }
-        mask_ptr = mask.data();
-        mask_stride_b = mask.stride(0);
-        mask_stride_h = mask.stride(1);
-        mask_stride_q = mask.stride(2);
-        mask_stride_k = mask.stride(3);
-    }
-
-    const int64_t qi_st_bz64 = static_cast<int64_t>(H_q) * Lq * D;
-    const int64_t ki_st_bz64 = static_cast<int64_t>(H_kv) * Lk * D;
-    const int64_t v_st_bz64 = static_cast<int64_t>(H_kv) * D * padded_Lk;
-    if (qi_st_bz64 > INT_MAX || ki_st_bz64 > INT_MAX || v_st_bz64 > INT_MAX) {
-        throw std::overflow_error(
-            "sage_sdpa_prequantized: tensor strides exceed int32 range; reduce batch/seq/head dimensions");
-    }
-
-    const int qi_st_h = Lq * D;
+    const int64_t qi_st_h = static_cast<int64_t>(Lq) * D;
     const int qi_st_n = D;
-    const int qi_st_bz = static_cast<int>(qi_st_bz64);
-    const int ki_st_h = Lk * D;
+    const int64_t qi_st_bz = H_q * qi_st_h;
+    const int64_t ki_st_h = static_cast<int64_t>(Lk) * D;
     const int ki_st_n = D;
-    const int ki_st_bz = static_cast<int>(ki_st_bz64);
+    const int64_t ki_st_bz = H_kv * ki_st_h;
     const int v_st_d = padded_Lk;
-    const int v_st_h = D * padded_Lk;
-    const int v_st_bz = static_cast<int>(v_st_bz64);
-    const int o_st_h = Lq * D;
+    const int64_t v_st_h = static_cast<int64_t>(D) * padded_Lk;
+    const int64_t v_st_bz = H_kv * v_st_h;
+    const int64_t o_st_h = qi_st_h;
     const int o_st_n = D;
-    const int o_st_bz = static_cast<int>(qi_st_bz64);
+    const int64_t o_st_bz = qi_st_bz;
 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+
     launch_sage_attn_kernel(
         q_int8.data(), k_int8.data(), v_int8.data(), o.data(),
         q_scale.data(), k_scale.data(), v_scale.data(),
-        mask_ptr, mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,
-        mask_dtype_code, cta_k,
+        mask.data, mask.stride_b, mask.stride_h, mask.stride_q, mask.stride_k,
+        mask.dtype_code, cta_k,
         B, Lq, Lk, H_q, H_kv, D,
         qi_st_bz, qi_st_n, qi_st_h,
         ki_st_bz, ki_st_n, ki_st_h,
         v_st_bz, v_st_h, v_st_d,
         o_st_bz, o_st_n, o_st_h,
-        sm_scale, output_dtype_code, stream);
+        sm_scale, output_dtype_code, stream, mask.tile_bias);
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1188,14 +1296,11 @@ void sage_attn(
             "sage_attn: packed V sequence extent must cover K and be a multiple of 64");
     }
 
-    const int64_t st_q_bz = static_cast<int64_t>(q.stride(0));
-    const int64_t st_k_bz = static_cast<int64_t>(k.stride(0));
-    const int64_t st_v_bz = static_cast<int64_t>(v.stride(0));
-    const int64_t st_o_bz = static_cast<int64_t>(o.stride(0));
-    if (st_q_bz > INT_MAX || st_k_bz > INT_MAX ||
-        st_v_bz > INT_MAX || st_o_bz > INT_MAX) {
+    // Sequence strides still feed the 32-bit within-head tile iterators.
+    if (q.stride(2) > INT_MAX || k.stride(2) > INT_MAX ||
+        v.stride(2) > INT_MAX || o.stride(2) > INT_MAX) {
         throw std::overflow_error(
-            "sage_attn: tensor strides exceed int32 range");
+            "sage_attn: within-head strides exceed int32 range");
     }
 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -1219,6 +1324,110 @@ void sage_attn(
 
 // Fused SageAttention SDPA: quant_qk + quant_v + sage_attn in one C++ call.
 // All scratch buffers are pre-allocated by the caller (Python frontend).
+static void launch_sage_sdpa(
+    nb::ndarray<nb::device::cuda> q,
+    nb::ndarray<nb::device::cuda> k,
+    nb::ndarray<nb::device::cuda> v,
+    nb::ndarray<nb::device::cuda> o,
+    void *q_int8,
+    void *q_scale,
+    void *k_int8,
+    void *k_scale,
+    void *v_int8,
+    void *v_scale,
+    float sm_scale,
+    int input_dtype_code,
+    int output_dtype_code,
+    uintptr_t stream_ptr,
+    uintptr_t anchor_indices_ptr,
+    std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
+    int cta_k, void* staging = nullptr)
+{
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4) {
+        throw std::runtime_error("sage_sdpa: q, k, v, o must be 4D [B,H,L,D]");
+    }
+
+    const int B = static_cast<int>(q.shape(0));
+    const int H_q = static_cast<int>(q.shape(1));
+    const int Lq = static_cast<int>(q.shape(2));
+    const int D = static_cast<int>(q.shape(3));
+    const int H_kv = static_cast<int>(k.shape(1));
+    const int Lk = static_cast<int>(k.shape(2));
+
+    const auto mask = parse_sage_attention_mask(
+        attn_mask, B, H_q, Lq, Lk, D, cta_k, q.device_id());
+
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("sage_sdpa: input_dtype_code must be 0 (fp32), 1 (fp16), or 2 (bf16)");
+    }
+    if (output_dtype_code != 1 && output_dtype_code != 2) {
+        throw std::runtime_error(
+            "sage_sdpa: output_dtype_code must be 1 (fp16) or 2 (bf16)");
+    }
+    if (!anchor_indices_ptr) {
+        throw std::runtime_error(
+            "sage_sdpa: anchor_indices scratch is required");
+    }
+    constexpr int BLKQ = 128;
+    const int WARPQ = D == 256 ? 16 : 32;
+    const int BLKK = cta_k;
+    const int WARPK = cta_k;
+    const int padded_Lk = ((Lk + cta_k - 1) / cta_k) * cta_k;
+
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+
+    launch_quant_qk_per_thread_int8(
+        q.data(), q_int8, q_scale,
+        k.data(), k_int8, k_scale,
+        B, H_q, Lq, H_kv, Lk, D,
+        BLKQ, WARPQ, BLKK, WARPK,
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        input_dtype_code,
+        reinterpret_cast<void *>(anchor_indices_ptr), stream);
+
+    launch_quant_v_int8_kernel(
+        v.data(), v_int8, v_scale,
+        B, H_kv, Lk, D, padded_Lk,
+        v.stride(0), v.stride(1), v.stride(2),
+        input_dtype_code, stream);
+
+    // Quantization packs each head contiguously, but a batch can exceed 2 GiB.
+    // Keep batch/head addressing wide all the way through the attention launch.
+    const int64_t qi_st_h = static_cast<int64_t>(Lq) * D;
+    const int64_t qi_st_bz = H_q * qi_st_h;
+    const int64_t ki_st_h = static_cast<int64_t>(Lk) * D;
+    const int64_t ki_st_bz = H_kv * ki_st_h;
+    const int64_t o_st_h = qi_st_h, o_st_bz = qi_st_bz;
+    const int qi_st_n = D, ki_st_n = D, o_st_n = D;
+    // v_int8 is [B*H_kv*D, padded_Lk] (2D from quant kernel).
+    // Attention expects V as [B, H, D, padded_N].
+    const int v_st_d  = padded_Lk;
+    const int64_t v_st_h = static_cast<int64_t>(D) * padded_Lk;
+    const int64_t v_st_bz = H_kv * v_st_h;
+
+    float* expanded = staging ? static_cast<float*>(o.data()) : nullptr;
+    const bool wrote_expanded = launch_sage_attn_kernel(
+        q_int8, k_int8, v_int8, staging ? staging : o.data(),
+        q_scale, k_scale, v_scale,
+        mask.data, mask.stride_b, mask.stride_h, mask.stride_q, mask.stride_k,
+        mask.dtype_code, cta_k,
+        B, Lq, Lk, H_q, H_kv, D,
+        qi_st_bz, qi_st_n, qi_st_h,
+        ki_st_bz, ki_st_n, ki_st_h,
+        v_st_bz, v_st_h, v_st_d,
+        o_st_bz, o_st_n, o_st_h,
+        sm_scale, output_dtype_code, stream, mask.tile_bias, expanded);
+    if (expanded && !wrote_expanded)
+        launch_sage_expand_bf16(staging, expanded, o.size(), stream);
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        throw std::runtime_error(
+            std::string("sage_sdpa kernel launch failed: ") + cudaGetErrorString(err));
+    }
+}
+
 void sage_sdpa(
     nb::ndarray<nb::device::cuda> q,
     nb::ndarray<nb::device::cuda> k,
@@ -1235,132 +1444,58 @@ void sage_sdpa(
     int output_dtype_code,
     uintptr_t stream_ptr,
     uintptr_t anchor_indices_ptr,
-    std::optional<nb::ndarray<nb::device::cuda>> attn_mask = std::nullopt,
-    int cta_k = 0)
+    std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
+    int cta_k)
 {
-    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4) {
-        throw std::runtime_error("sage_sdpa: q, k, v, o must be 4D [B,H,L,D]");
+    launch_sage_sdpa(q, k, v, o, q_int8.data(), q_scale.data(), k_int8.data(),
+                     k_scale.data(), v_int8.data(), v_scale.data(), sm_scale,
+                     input_dtype_code, output_dtype_code, stream_ptr,
+                     anchor_indices_ptr, attn_mask, cta_k);
+}
+
+static void sage_sdpa_workspace(
+    nb::ndarray<nb::device::cuda> q, nb::ndarray<nb::device::cuda> k,
+    nb::ndarray<nb::device::cuda> v, nb::ndarray<nb::device::cuda, nb::c_contig> o,
+    nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> scratch,
+    float scale, int input_code, int output_code, uintptr_t stream,
+    std::optional<nb::ndarray<nb::device::cuda>> mask, int cta_k)
+{
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4 ||
+        (cta_k != 64 && cta_k != 128) || scratch.device_id() != q.device_id()) {
+        throw std::invalid_argument("invalid sage_sdpa workspace, tile or input shape");
     }
-
-    const int B = static_cast<int>(q.shape(0));
-    const int H_q = static_cast<int>(q.shape(1));
-    const int Lq = static_cast<int>(q.shape(2));
-    const int D = static_cast<int>(q.shape(3));
-    const int H_kv = static_cast<int>(k.shape(1));
-    const int Lk = static_cast<int>(k.shape(2));
-
-    const void *mask_ptr = nullptr;
-    int64_t mask_stride_b = 0;
-    int64_t mask_stride_h = 0;
-    int64_t mask_stride_q = 0;
-    int64_t mask_stride_k = 0;
-    int mask_dtype_code = -1;
-    if (attn_mask.has_value()) {
-        const auto &mask = attn_mask.value();
-        if (mask.ndim() != 4 || mask.shape(0) != B || mask.shape(1) != H_q ||
-            mask.shape(2) != Lq || mask.shape(3) != Lk) {
-            throw std::runtime_error(
-                "sage_sdpa: attention mask must be expanded to [B,H_q,Lq,Lk]");
-        }
-        if (mask.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bool) {
-            mask_dtype_code = 3;
-        } else {
-            mask_dtype_code = map_dtype_to_code(mask.dtype());
-        }
-        if (mask_dtype_code < 0 || mask_dtype_code > 3) {
-            throw std::runtime_error(
-                "sage_sdpa: attention mask must be bool, float16, bfloat16, or float32");
-        }
-        mask_ptr = mask.data();
-        mask_stride_b = mask.stride(0);
-        mask_stride_h = mask.stride(1);
-        mask_stride_q = mask.stride(2);
-        mask_stride_k = mask.stride(3);
+    const size_t b = q.shape(0), hq = q.shape(1), hk = k.shape(1);
+    const size_t nq = q.shape(2), nk = k.shape(2), d = q.shape(3);
+    if (!b || !hq || !hk || !nq || !nk || hq % hk || (d != 64 && d != 128 && d != 256) ||
+        k.shape(0) != b || k.shape(3) != d || q.stride(3) != 1 || k.stride(3) != 1 || v.stride(3) != 1 ||
+        q.device_id() != k.device_id() || q.device_id() != v.device_id() || q.device_id() != o.device_id() ||
+        map_dtype_to_code(q.dtype()) != input_code || q.dtype() != k.dtype() || q.dtype() != v.dtype() ||
+        map_dtype_to_code(o.dtype()) != output_code || reinterpret_cast<uintptr_t>(scratch.data()) % 16) {
+        throw std::invalid_argument("incompatible sage_sdpa tensor layout or dtype");
     }
-
-    if (input_dtype_code < 0 || input_dtype_code > 2) {
-        throw std::runtime_error("sage_sdpa: input_dtype_code must be 0 (fp32), 1 (fp16), or 2 (bf16)");
+    for (int axis = 0; axis < 4; ++axis) {
+        if (v.shape(axis) != k.shape(axis) || o.shape(axis) != q.shape(axis))
+            throw std::invalid_argument("incompatible sage_sdpa tensor dimensions");
     }
-    if (output_dtype_code != 1 && output_dtype_code != 2) {
-        throw std::runtime_error(
-            "sage_sdpa: output_dtype_code must be 1 (fp16) or 2 (bf16)");
-    }
-    if (cta_k == 0) {
-        cta_k = !attn_mask.has_value() && D >= 128 && Lk > 1024
-            ? 128
-            : 64;
-    }
-    if (cta_k != 64 && cta_k != 128) {
-        throw std::runtime_error("sage_sdpa: cta_k must be 64 or 128");
-    }
-    if (cta_k == 128 && (D == 64 || attn_mask.has_value())) {
-        throw std::runtime_error(
-            "sage_sdpa: cta_k 128 requires unmasked head_dim 128 or 256");
-    }
-    if (!anchor_indices_ptr) {
-        throw std::runtime_error(
-            "sage_sdpa: anchor_indices scratch is required");
-    }
-    constexpr int BLKQ = 128;
-    const int WARPQ = D == 256 ? 16 : 32;
-    const int BLKK = cta_k;
-    const int WARPK = cta_k;
-    const int padded_Lk = ((Lk + cta_k - 1) / cta_k) * cta_k;
-
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-
-    launch_quant_qk_per_thread_int8(
-        q.data(), q_int8.data(), q_scale.data(),
-        k.data(), k_int8.data(), k_scale.data(),
-        B, H_q, Lq, H_kv, Lk, D,
-        BLKQ, WARPQ, BLKK, WARPK,
-        q.stride(0), q.stride(1), q.stride(2),
-        k.stride(0), k.stride(1), k.stride(2),
-        input_dtype_code,
-        reinterpret_cast<void *>(anchor_indices_ptr), stream);
-
-    launch_quant_v_int8_kernel(
-        v.data(), v_int8.data(), v_scale.data(),
-        B, H_kv, Lk, D, padded_Lk,
-        v.stride(0), v.stride(1), v.stride(2),
-        input_dtype_code, stream);
-
-    // int64_t arithmetic to detect overflow before narrowing to int.
-    const int64_t qi_st_bz64 = static_cast<int64_t>(H_q)  * Lq * D;
-    const int64_t ki_st_bz64 = static_cast<int64_t>(H_kv) * Lk * D;
-    const int64_t v_st_bz64  = static_cast<int64_t>(H_kv) * D * padded_Lk;
-
-    if (qi_st_bz64 > INT_MAX || ki_st_bz64 > INT_MAX || v_st_bz64 > INT_MAX) {
-        throw std::overflow_error(
-            "sage_sdpa: tensor strides exceed int32 range; reduce batch/seq/head dimensions");
-    }
-
-    const int qi_st_h = Lq * D, qi_st_n = D, qi_st_bz = static_cast<int>(qi_st_bz64);
-    const int ki_st_h = Lk * D, ki_st_n = D, ki_st_bz = static_cast<int>(ki_st_bz64);
-    const int o_st_h  = Lq * D, o_st_n  = D, o_st_bz  = static_cast<int>(qi_st_bz64);
-    // v_int8 is [B*H_kv*D, padded_Lk] (2D from quant kernel).
-    // Attention expects V as [B, H, D, padded_N].
-    const int v_st_d  = padded_Lk;
-    const int v_st_h  = D * padded_Lk;
-    const int v_st_bz = static_cast<int>(v_st_bz64);
-
-    launch_sage_attn_kernel(
-        q_int8.data(), k_int8.data(), v_int8.data(), o.data(),
-        q_scale.data(), k_scale.data(), v_scale.data(),
-        mask_ptr, mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,
-        mask_dtype_code, cta_k,
-        B, Lq, Lk, H_q, H_kv, D,
-        qi_st_bz, qi_st_n, qi_st_h,
-        ki_st_bz, ki_st_n, ki_st_h,
-        v_st_bz, v_st_h, v_st_d,
-        o_st_bz, o_st_n, o_st_h,
-        sm_scale, output_dtype_code, stream);
-
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        throw std::runtime_error(
-            std::string("sage_sdpa kernel launch failed: ") + cudaGetErrorString(err));
-    }
+    const size_t key_tiles = (nk + cta_k - 1) / cta_k;
+    size_t offset = 0;
+    auto take = [&](size_t bytes) {
+        if (bytes > scratch.size() - offset)
+            throw std::invalid_argument("sage_sdpa workspace is too small");
+        auto *ptr = scratch.data() + offset;
+        offset += bytes;
+        return ptr;
+    };
+    void* staging = output_code == 0 ? take(sizeof(uint16_t) * q.size()) : nullptr;
+    auto *qi = take(q.size());
+    auto *ki = take(k.size());
+    auto *vi = take(b * hk * d * key_tiles * cta_k);
+    auto *qs = take(sizeof(float) * b * hq * ((nq + 127) / 128) * (d == 256 ? 64 : 32));
+    auto *ks = take(sizeof(float) * b * hk * key_tiles * 4);
+    auto *vs = take(sizeof(float) * b * hk * d);
+    auto *anchors = take(sizeof(int32_t) * b * hk);
+    launch_sage_sdpa(q, k, v, nb::ndarray<nb::device::cuda>(o), qi, qs, ki, ks, vi, vs, scale, input_code,
+                     staging ? 2 : output_code, stream, reinterpret_cast<uintptr_t>(anchors), mask, cta_k, staging);
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,6 +1634,30 @@ void na3d(
         scale, dtype_code, stream);
 }
 
+// Nanobind wrapper for window attention over stacked key planes
+void window_attention(
+    nb::ndarray<nb::device::cuda> q,
+    nb::ndarray<nb::device::cuda> k,
+    nb::ndarray<nb::device::cuda> v,
+    nb::ndarray<nb::device::cuda> out,
+    int64_t batch, int64_t tq, int64_t tk, int64_t h_size, int64_t w_size,
+    int64_t num_heads, int64_t kv_heads, int64_t head_dim,
+    const std::vector<int>& kh, const std::vector<int>& kw,
+    int64_t temporal_window, int clamp,
+    float scale,
+    int dtype_code,
+    uintptr_t stream_ptr)
+{
+    if (kh.size() != kw.size() || kh.empty() || kh.size() > 8)
+        throw std::invalid_argument("window_attention: kh and kw need the same length, 1 to 8 windows");
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    launch_window_attention_kernel(
+        q.data(), k.data(), v.data(), out.data(),
+        (int)batch, (int)tq, (int)tk, (int)h_size, (int)w_size, (int)num_heads, (int)kv_heads, (int)head_dim,
+        kh.data(), kw.data(), (int)kh.size(), (int)temporal_window, clamp,
+        scale, dtype_code, stream);
+}
+
 // Nanobind wrappers for Sol-Attn sparse attention
 static void check_block_len(const nb::ndarray<nb::device::cuda>& b, int64_t seq_len, const char* who) {
     if (b.dtype() != nb::dtype<int32_t>() || b.ndim() != 1 || b.stride(0) != 1 ||
@@ -1511,15 +1670,32 @@ static void need_elems(const nb::ndarray<nb::device::cuda>& a, int64_t n, const 
         throw std::runtime_error(std::string(who) + ": " + what + " must have " + std::to_string(n)
                                  + " elements, got " + std::to_string(a.size()));
 }
+// A Sol-Attn entry as built for the `head_dim` in scope.
+#define SOL_PICK(hd, name) head_dim == hd ? name##_hd##hd :
+#define SOL_FN(name) (SOL_WIDTHS(SOL_PICK, name) head_dim == 128 ? name :                                 \
+                      throw std::runtime_error("sol_attn: no build for head_dim " + std::to_string(head_dim)))
+// staging: `ws` is a row order's staging buffer (the Plan's "stage" bytes), not the workspace
 static void need_workspace(const nb::ndarray<nb::device::cuda>& ws, int64_t batch, int64_t seq_len,
-                           int64_t num_heads, int64_t token_aug, const char* who) {
-    int64_t v[48];
-    const int n = sol_attn_plan((int)batch, (int)seq_len, (int)num_heads, (int)token_aug, v, 48);
-    if (n > 48 || (int64_t)ws.size() < v[n - 1])   // last slot is "total"
-        throw std::runtime_error(std::string(who) + ": workspace too small for this shape");
+                           int64_t key_len, int64_t num_heads, int64_t head_dim, int64_t token_aug,
+                           const char* who, bool staging = false) {
+    int64_t v[64];
+    const int n = SOL_FN(sol_attn_plan)((int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)token_aug,
+                                        v, 64);
+    const std::string what = std::string(who) + (staging ? ": staging buffer" : ": workspace");
+    if (n > 64 || (int64_t)ws.size() < v[n - (staging ? 2 : 1)])   // the last two slots are "stage" and "total"
+        throw std::runtime_error(what + " too small for this shape");
+    if (ws.dtype() != nb::dtype<uint8_t>())   // the Plan's offsets are bytes
+        throw std::runtime_error(what + " must be a uint8 array");
+}
+// A sink is a [start, end) block range: a negative start becomes that many extra entries in each routed
+// list, with block ids wrapped through uint16_t.
+static void need_sinks(int64_t start, int64_t end, const char* who, const char* what) {
+    if (start < 0 || end < start)
+        throw std::runtime_error(std::string(who) + ": " + what + " must be a [start, end) range with 0 <= start <= end");
 }
 // q/k/v/out element code for launch_sol_attn: 0 = bfloat16, 1 = float16, -1 = neither
-static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
+static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a, bool allow_float = false) {
+    if (allow_float && a.dtype() == nb::dtype<float>()) return 2;
     if (a.dtype().bits != 16) return -1;
     if (a.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bfloat) return 0;
     if (a.dtype().code == (uint8_t)nb::dlpack::dtype_code::Float) return 1;
@@ -1527,10 +1703,10 @@ static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
 }
 static void need_bthd(const nb::ndarray<nb::device::cuda>& a, int64_t b, int64_t t, int64_t h, int64_t d,
                       int elem, const char* who, const char* what) {
-    if (a.ndim() != 4 || sol_elem_code(a) != elem ||
+    if (a.ndim() != 4 || sol_elem_code(a, elem == 2) != elem ||
         a.shape(0) != (size_t)b || a.shape(1) != (size_t)t || a.shape(2) != (size_t)h || a.shape(3) != (size_t)d)
         throw std::runtime_error(std::string(who) + ": " + what
-                                 + " must be a (B, T, H, D) array of q's dtype (bfloat16 or float16)");
+                                 + " must be a (B, T, H, D) array of q's dtype");
 }
 // The kernels stage rows with 16-byte loads: unit last stride, 16 B base, and
 // leading strides (of non-singleton dims) that keep every row 16 B aligned.
@@ -1550,12 +1726,32 @@ static void need_contiguous(const A& a, const char* who, const char* what) {
         expect *= (int64_t)a.shape(i);
     }
 }
+// per-head row order: contiguous int32, B*H*T elements
+static void need_order(const nb::ndarray<nb::device::cuda>& order, int64_t batch, int64_t seq_len,
+                       int64_t num_heads, const char* who) {
+    if (order.dtype() != nb::dtype<int32_t>() || (int64_t)order.size() != batch * num_heads * seq_len)
+        throw std::runtime_error(std::string(who) + ": order must be an int32 array of B*H*T row indices");
+    need_contiguous(order, who, "order");
+}
+
+// [B, S, N] whose rows are contiguous but may sit in a wider tensor (column slice); returns the row stride
+template <class A>
+static int64_t row_stride_3d(const A& a, const char* who, const char* what) {
+    const int64_t ld = a.shape(1) > 1 ? a.stride(1) : a.shape(2);
+    if ((a.shape(2) > 1 && a.stride(2) != 1) || ld < a.shape(2)
+        || (a.shape(0) > 1 && a.stride(0) != ld * a.shape(1)))
+        throw std::runtime_error(std::string(who) + ": " + what + " rows must be contiguous with a uniform row stride");
+    return ld;
+}
 
 // Workspace dims and slot byte offsets, from the C++ Plan (the one definition).
-nb::dict sol_attn_plan_py(int64_t batch, int64_t seq_len, int64_t num_heads, int64_t token_aug = 0) {
-    int64_t v[48];
-    const int n = sol_attn_plan((int)batch, (int)seq_len, (int)num_heads, (int)token_aug, v, 48);
-    if (n > 48)
+// key_len < 0: k/v as long as q.
+nb::dict sol_attn_plan_py(int64_t batch, int64_t seq_len, int64_t num_heads, int64_t token_aug = 0,
+                          int64_t key_len = -1, int64_t head_dim = 128) {
+    int64_t v[64];
+    const int n = SOL_FN(sol_attn_plan)((int)batch, (int)seq_len, (int)(key_len < 0 ? seq_len : key_len),
+                                        (int)num_heads, (int)token_aug, v, 64);
+    if (n > 64)
         throw std::runtime_error("sol_attn_plan: Plan grew past the binding's buffer");
     nb::dict d;
     for (int i = 0; i < n && sol_attn_plan_names[i]; ++i) d[sol_attn_plan_names[i]] = v[i];
@@ -1573,45 +1769,68 @@ void sol_attn(
     int64_t sink_start, int64_t sink_end, int64_t sink_q_start, int64_t sink_q_end,
     uintptr_t stream_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> key_bias = std::nullopt,
-    std::optional<nb::ndarray<nb::device::cuda>> threshold = std::nullopt,
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt,
-    bool tail = true, int64_t token_aug = 0)
+    int64_t tail = 1, int64_t token_aug = 0, int64_t q_offset = 0,   // tail: 0 none, 1 per query block, 2 per row
+    std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
+    int64_t topk_count = -1)   // >= 0: top-k routing with this many key blocks beyond the sinks
 {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    if (threshold && (int64_t)threshold->size() != batch * num_heads * ((seq_len + 63) / 64))
-        throw std::runtime_error("sol_attn: threshold must have B*H*ceil(T/64) elements");
+    // k and v may be longer than q (seq_len is q's length)
+    const int64_t key_len = k.ndim() == 4 ? (int64_t)k.shape(1) : seq_len;
+    // first: the plan rejects non-positive extents, which would size nothing below
+    need_workspace(workspace, batch, seq_len, key_len, num_heads, head_dim, token_aug, "sol_attn");
+    need_sinks(sink_start, sink_end, "sol_attn", "sink_blocks");
+    need_sinks(sink_q_start, sink_q_end, "sol_attn", "sink_q");
+    if (block_len && key_len != seq_len)
+        throw std::runtime_error("sol_attn: block_len needs q and k of the same length");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn");
-    const int elem = sol_elem_code(q);
-    if (elem < 0) throw std::runtime_error("sol_attn: q must be bfloat16 or float16");
+    if (q_offset < 0 || q_offset > key_len - seq_len)   // also k shorter than q
+        throw std::runtime_error("sol_attn: q_offset must leave the queries inside the keys");
+    const int elem = sol_elem_code(q, true);
+    if (elem < 0) throw std::runtime_error("sol_attn: q must be bfloat16, float16 or float32");
+    if (elem == 2) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, q.device_id()) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, q.device_id()) != cudaSuccess ||
+            !((major == 7 && minor == 5) || (major == 8 && minor == 0)))
+            throw std::runtime_error("sol_attn: native float32 input requires SM75 or SM80");
+    }
     need_bthd(q, batch, seq_len, num_heads, head_dim, elem, "sol_attn", "q");
-    need_bthd(k, batch, seq_len, num_heads, head_dim, elem, "sol_attn", "k");
-    need_bthd(v, batch, seq_len, num_heads, head_dim, elem, "sol_attn", "v");
+    need_bthd(k, batch, key_len, num_heads, head_dim, elem, "sol_attn", "k");
+    need_bthd(v, batch, key_len, num_heads, head_dim, elem, "sol_attn", "v");
     need_bthd(out, batch, seq_len, num_heads, head_dim, elem, "sol_attn", "out");
     need_staging_layout(q, "sol_attn", "q");
     need_staging_layout(k, "sol_attn", "k");
     need_staging_layout(v, "sol_attn", "v");
     need_contiguous(out, "sol_attn", "out");
-    need_workspace(workspace, batch, seq_len, num_heads, token_aug, "sol_attn");
-    if (key_bias) need_elems(*key_bias, batch * seq_len, "sol_attn", "key_bias");
+    if (key_bias) need_elems(*key_bias, batch * key_len, "sol_attn", "key_bias");
+    if (key_bias && key_bias->dtype() != nb::dtype<float>())
+        throw std::runtime_error("sol_attn: key_bias must be float32");
+    if (order) {
+        if (key_len != seq_len || q_offset != 0 || block_len || key_bias)
+            throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset, block_len or key_bias");
+        need_order(*order, batch, seq_len, num_heads, "sol_attn");
+    }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
-    launch_sol_attn(
+    SOL_FN(launch_sol_attn)(
         q.data(), k.data(), v.data(), out.data(), workspace.data(),
-        (int)batch, (int)seq_len, (int)num_heads, (int)head_dim, elem,
+        (int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)head_dim, elem,
         tau, scale,
         key_bias ? key_bias->data() : nullptr,
-        threshold ? threshold->data() : nullptr,
-        block_len ? block_len->data() : nullptr, tail ? 1 : 0,
-        (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end,
+        block_len ? block_len->data() : nullptr, (int)tail, 1,
+        (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end, (int)q_offset,
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
-        v.stride(0), v.stride(1), v.stride(2), (int)token_aug, stream);
+        v.stride(0), v.stride(1), v.stride(2), (int)token_aug, stream,
+        order ? order->data() : nullptr, (int)topk_count);
 }
 
 void sol_producer_begin_py(nb::ndarray<nb::device::cuda> workspace,
                            int64_t batch, int64_t seq_len, int64_t num_heads,
-                           uintptr_t stream_ptr, int64_t token_aug = 0) {
-    sol_producer_begin(workspace.data(), (int)batch, (int)seq_len,
-                       (int)num_heads, (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
+                           uintptr_t stream_ptr, int64_t token_aug = 0, int64_t head_dim = 128) {
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_producer_begin");
+    SOL_FN(sol_producer_begin)(workspace.data(), (int)batch, (int)seq_len,
+                               (int)num_heads, (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void sol_producer_chunk_py(
@@ -1622,27 +1841,153 @@ void sol_producer_chunk_py(
     float rope_eps, int64_t rot_dim, int64_t t0, int64_t m,
     int64_t batch, int64_t seq_len, int64_t num_heads,
     uintptr_t stream_ptr,
-    std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt, int64_t token_aug = 0) {
+    std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt, int64_t token_aug = 0,
+    bool split_half = true, std::optional<nb::ndarray<nb::device::cuda>> staging = std::nullopt,
+    int64_t head_dim = 128) {
     if (batch != 1)
         throw std::runtime_error("sol_producer_chunk: the producer path is B=1 only");
-    if (rot_dim <= 0 || rot_dim > 128 || rot_dim % 8)
-        throw std::runtime_error("sol_producer_chunk: rot_dim must be a multiple of 8 in (0, 128]");
     if (t0 < 0 || m < 0 || t0 + m > seq_len || (m && t0 % 64))
         throw std::runtime_error("sol_producer_chunk: chunk [t0, t0 + m) must lie in [0, seq_len] with a 64-aligned start");
     if (block_len) check_block_len(*block_len, seq_len, "sol_producer_chunk");
-    need_workspace(workspace, batch, seq_len, num_heads, token_aug, "sol_producer_chunk");
-    need_elems(qkv, m * 3 * num_heads * 128, "sol_producer_chunk", "qkv");
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_producer_chunk");
+    if (staging)
+        need_workspace(*staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_producer_chunk", true);
+    if (rot_dim <= 0 || rot_dim > head_dim || rot_dim % (head_dim / 16))
+        throw std::runtime_error("sol_producer_chunk: rot_dim must be a multiple of head_dim / 16 in (0, head_dim]");
+    need_elems(qkv, m * 3 * num_heads * head_dim, "sol_producer_chunk", "qkv");
     need_elems(fab, seq_len * rot_dim * 2, "sol_producer_chunk", "fab");
-    need_elems(qw, 128, "sol_producer_chunk", "qw");
-    need_elems(kw, 128, "sol_producer_chunk", "kw");
-    need_elems(kmean, batch * num_heads * 128, "sol_producer_chunk", "kmean");
-    need_elems(vscale, batch * num_heads * 128, "sol_producer_chunk", "vscale");
-    sol_producer_chunk(workspace.data(), qkv.data(), fab.data(), qw.data(),
-                       kw.data(), kmean.data(), vscale.data(),
-                       block_len ? block_len->data() : nullptr,
-                       rope_eps, (int)rot_dim, (int)t0, (int)m,
-                       (int)batch, (int)seq_len, (int)num_heads, (int)token_aug,
-                       reinterpret_cast<cudaStream_t>(stream_ptr));
+    need_elems(qw, head_dim, "sol_producer_chunk", "qw");
+    need_elems(kw, head_dim, "sol_producer_chunk", "kw");
+    need_elems(kmean, batch * num_heads * head_dim, "sol_producer_chunk", "kmean");
+    need_elems(vscale, batch * num_heads * head_dim, "sol_producer_chunk", "vscale");
+    SOL_FN(sol_producer_chunk)(workspace.data(), qkv.data(), fab.data(), qw.data(),
+                               kw.data(), kmean.data(), vscale.data(),
+                               block_len ? block_len->data() : nullptr,
+                               rope_eps, (int)rot_dim, split_half, (int)t0, (int)m,
+                               (int)batch, (int)seq_len, (int)num_heads, (int)token_aug,
+                               reinterpret_cast<cudaStream_t>(stream_ptr), staging ? staging->data() : nullptr);
+}
+
+void sol_group_features_py(
+    nb::ndarray<nb::device::cuda> staging, nb::ndarray<nb::device::cuda> dir8,
+    nb::ndarray<nb::device::cuda> dsc, nb::ndarray<nb::device::cuda> doff, nb::ndarray<nb::device::cuda> feat,
+    int64_t batch, int64_t seq_len, int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr,
+    int64_t head_dim = 128) {
+    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_group_features", true);
+    const int64_t bh = batch * num_heads;
+    if (dir8.dtype() != nb::dtype<int8_t>() || (int64_t)dir8.size() != bh * 16 * head_dim)
+        throw std::runtime_error("sol_group_features: dir8 must be int8 [B*H, 16, D]");
+    if (dsc.dtype() != nb::dtype<float>() || (int64_t)dsc.size() != bh * 16 ||
+        doff.dtype() != nb::dtype<float>() || (int64_t)doff.size() != bh * 16)
+        throw std::runtime_error("sol_group_features: dsc and doff must be float32 [B*H, 16]");
+    if ((int64_t)feat.size() != bh * (nblocks * 64 + 1) * 16 || feat.dtype() != nb::dtype<int8_t>())
+        throw std::runtime_error("sol_group_features: feat must be int8 [B*H, nblocks * 64 + 1, 16]");
+    need_contiguous(dir8, "sol_group_features", "dir8");
+    need_contiguous(dsc, "sol_group_features", "dsc");
+    need_contiguous(doff, "sol_group_features", "doff");
+    need_contiguous(feat, "sol_group_features", "feat");
+    SOL_FN(sol_group_features)(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
+                               (int)batch, (int)seq_len, (int)num_heads, (int)b0, (int)nblocks,
+                               reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void sol_key_basis_py(
+    nb::ndarray<nb::device::cuda> q8, nb::ndarray<nb::device::cuda> k8, nb::ndarray<nb::device::cuda> kmean,
+    nb::ndarray<nb::device::cuda> scratch, nb::ndarray<nb::device::cuda> dir8, nb::ndarray<nb::device::cuda> dsc,
+    nb::ndarray<nb::device::cuda> doff, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_key_basis";
+    for (const auto* x : {&q8, &k8})
+        if (x->ndim() != 3 || x->dtype() != nb::dtype<int8_t>() || x->stride(2) != 1 || x->shape(1) < 1 ||
+            x->shape(0) != q8.shape(0) || x->shape(2) != q8.shape(2) || x->shape(2) % 32 || x->shape(2) < 32 ||
+            x->shape(2) > 256)
+            throw std::runtime_error("sol_key_basis: q8 and k8 must be int8 [B*H, rows, D], D a multiple of 32, "
+                                     "at most 256");
+    for (const auto* x : {&q8, &k8})   // rows are read 16 bytes at a time
+        if (reinterpret_cast<uintptr_t>(x->data()) % 16 || x->stride(0) % 16 || x->stride(1) % 16)
+            throw std::runtime_error("sol_key_basis: q8 and k8 rows must be 16-byte aligned");
+    const int64_t bh = q8.shape(0), d = q8.shape(2);
+    if (kmean.dtype() != nb::dtype<float>() || dsc.dtype() != nb::dtype<float>() ||
+        doff.dtype() != nb::dtype<float>() || scratch.dtype() != nb::dtype<int32_t>() ||
+        dir8.dtype() != nb::dtype<int8_t>())
+        throw std::runtime_error("sol_key_basis: kmean, dsc and doff must be float32, scratch int32, dir8 int8");
+    need_elems(kmean, bh * d, kFn, "kmean");
+    need_elems(scratch, bh * 6 * (d + 1) * d, kFn, "scratch");
+    need_elems(dir8, bh * 16 * d, kFn, "dir8");
+    need_elems(dsc, bh * 16, kFn, "dsc");
+    need_elems(doff, bh * 16, kFn, "doff");
+    need_contiguous(kmean, kFn, "kmean");
+    need_contiguous(scratch, kFn, "scratch");
+    need_contiguous(dir8, kFn, "dir8");
+    need_contiguous(dsc, kFn, "dsc");
+    need_contiguous(doff, kFn, "doff");
+    sol_key_basis(q8.data(), q8.stride(0), q8.stride(1), (int)q8.shape(1), k8.data(), k8.stride(0), k8.stride(1),
+                  (int)k8.shape(1), kmean.data(), (int)bh, (int)d, scratch.data(), dir8.data(), dsc.data(), doff.data(),
+                  reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+// feat [BH, n + 1, 16] int8 and a permutation [BH, nodes * size] int32; returns the slots per head
+static int64_t need_tree(const nb::ndarray<nb::device::cuda>& feat, const nb::ndarray<nb::device::cuda>& perm,
+                         int64_t size, const char* who) {
+    if (feat.ndim() != 3 || feat.dtype() != nb::dtype<int8_t>() || feat.shape(1) < 2 || feat.shape(2) != 16 ||
+        perm.ndim() != 2 || perm.dtype() != nb::dtype<int32_t>() || perm.shape(0) != feat.shape(0) ||
+        size <= 0 || perm.shape(1) % size || perm.shape(1) + 1 < feat.shape(1))
+        throw std::runtime_error(std::string(who) + ": feat must be int8 [BH, n + 1, 16], the row orders int32 "
+                                                    "[BH, nodes * size]");
+    need_contiguous(feat, who, "feat");
+    need_contiguous(perm, who, "the row order");
+    return (int64_t)perm.shape(1);
+}
+
+void sol_group_top_py(
+    nb::ndarray<nb::device::cuda> feat, std::optional<nb::ndarray<nb::device::cuda>> src,
+    nb::ndarray<nb::device::cuda> dst, nb::ndarray<nb::device::cuda> scratch, int64_t size, int64_t levels,
+    uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_top";
+    const int64_t total = need_tree(feat, dst, size, kFn), bh = feat.shape(0);
+    if (src && need_tree(feat, *src, size, kFn) != total)
+        throw std::runtime_error("sol_group_top: src and dst must have one shape");
+    if (levels < 1 || levels > 5 || size % (64 << levels))
+        throw std::runtime_error("sol_group_top: 1 to 5 levels, down to nodes of whole 64-slot blocks");
+    if (scratch.dtype() != nb::dtype<int32_t>())   // the kernel keeps a 32-bit word per slot
+        throw std::runtime_error("sol_group_top: scratch must be int32");
+    need_elems(scratch, bh * total, kFn, "scratch");
+    need_contiguous(scratch, kFn, "scratch");
+    sol_group_top(feat.data(), src ? src->data() : nullptr, dst.data(), scratch.data(), (int)bh,
+                  (int)feat.shape(1) - 1, (int)size, (int)total, (int)levels,
+                  reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void sol_group_leaves_py(
+    nb::ndarray<nb::device::cuda> feat, std::optional<nb::ndarray<nb::device::cuda>> perm,
+    nb::ndarray<nb::device::cuda> order, int64_t start, int64_t size, bool stored, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_leaves";
+    need_tree(feat, order, 1, kFn);
+    const int64_t bh = feat.shape(0), n = feat.shape(1) - 1, t = order.shape(1);
+    const int64_t total = perm ? need_tree(feat, *perm, size, kFn) : size;
+    if (start < 0 || start + n > t || total < n)
+        throw std::runtime_error("sol_group_leaves: the rows must fit order from start on, and the nodes");
+    sol_group_leaves(feat.data(), perm ? perm->data() : nullptr, order.data(), (int)bh, (int)n, (int)size, (int)total,
+                     (int)t, (int)start, stored, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void sol_attn_reorder_py(
+    nb::ndarray<nb::device::cuda> workspace, nb::ndarray<nb::device::cuda> staging,
+    nb::ndarray<nb::device::cuda> order,
+    nb::ndarray<nb::device::cuda> kmean, nb::ndarray<nb::device::cuda> vscale,
+    int64_t batch, int64_t seq_len, int64_t num_heads, uintptr_t stream_ptr,
+    std::optional<nb::ndarray<nb::device::cuda>> vfac = std::nullopt, int64_t vfac_rows = 0,
+    int64_t head_dim = 128) {
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder");
+    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder", true);
+    if (vfac && (vfac_rows <= 0 || vfac->dtype() != nb::dtype<float>() ||
+                 (int64_t)vfac->size() != ((seq_len + vfac_rows - 1) / vfac_rows) * batch * num_heads * head_dim))
+        throw std::runtime_error("sol_attn_reorder: vfac must be float32 [ceil(T / vfac_rows), B*H, D]");
+    need_order(order, batch, seq_len, num_heads, "sol_attn_reorder");
+    need_elems(kmean, batch * num_heads * head_dim, "sol_attn_reorder", "kmean");
+    need_elems(vscale, batch * num_heads * head_dim, "sol_attn_reorder", "vscale");
+    SOL_FN(sol_attn_reorder)(workspace.data(), staging.data(), order.data(), kmean.data(), vscale.data(),
+                             (int)batch, (int)seq_len, (int)num_heads, reinterpret_cast<cudaStream_t>(stream_ptr),
+                             vfac ? vfac->data() : nullptr, (int)vfac_rows);
 }
 
 void sol_attn_core_py(
@@ -1653,25 +1998,30 @@ void sol_attn_core_py(
     float tau, float scale,
     int64_t sink_start, int64_t sink_end, int64_t sink_q_start, int64_t sink_q_end,
     uintptr_t stream_ptr,
-    std::optional<nb::ndarray<nb::device::cuda>> threshold = std::nullopt,
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt,
-    bool tail = true, int64_t token_aug = 0) {
-    const int64_t stats = batch * num_heads * 128;
+    int64_t tail = 1, int64_t token_aug = 0,   // tail: 0 none, 1 per query block, 2 per row
+    std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
+    int64_t topk_count = -1,                   // >= 0: top-k routing with this many key blocks beyond the sinks
+    int64_t head_dim = 128) {
+    const int64_t stats = batch * num_heads * head_dim;
     if ((int64_t)vscale.size() != stats || (int64_t)kmean_next.size() != stats ||
         (int64_t)vamax_out.size() != stats)
-        throw std::runtime_error("sol_attn_core: vscale/kmean_next/vamax_out must have B*H*128 elements");
-    if (threshold && (int64_t)threshold->size() != batch * num_heads * ((seq_len + 63) / 64))
-        throw std::runtime_error("sol_attn_core: threshold must have B*H*ceil(T/64) elements");
+        throw std::runtime_error("sol_attn_core: vscale/kmean_next/vamax_out must have B*H*D elements");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn_core");
-    need_workspace(workspace, batch, seq_len, num_heads, token_aug, "sol_attn_core");
-    need_elems(out, batch * seq_len * num_heads * 128, "sol_attn_core", "out");
-    launch_sol_attn_core(
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_attn_core");
+    need_sinks(sink_start, sink_end, "sol_attn_core", "sink_blocks");
+    need_sinks(sink_q_start, sink_q_end, "sol_attn_core", "sink_q");
+    need_elems(out, batch * seq_len * num_heads * head_dim, "sol_attn_core", "out");
+    if (sol_elem_code(out) != 0) throw std::runtime_error("sol_attn_core: out must be bfloat16");
+    if (order) need_order(*order, batch, seq_len, num_heads, "sol_attn_core");
+    SOL_FN(launch_sol_attn_core)(
         workspace.data(), out.data(), vscale.data(), kmean_next.data(), vamax_out.data(),
-        block_len ? block_len->data() : nullptr, tail ? 1 : 0,
+        block_len ? block_len->data() : nullptr, (int)tail,
         (int)batch, (int)seq_len, (int)num_heads,
-        tau, scale, threshold ? threshold->data() : nullptr,
+        tau, scale,
         (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end,
-        (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
+        (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr), order ? order->data() : nullptr,
+        (int)topk_count);
 }
 
 // Nanobind wrapper for fused AdaLN (LayerNorm statistics)
@@ -1725,8 +2075,14 @@ bool cutlass_fp16_conv3d(
     int64_t N, int64_t D, int64_t H, int64_t W, int64_t C,
     int64_t K, int64_t T, int64_t R, int64_t S,
     int64_t sd, int64_t sh, int64_t sw,
-    uintptr_t stream_ptr, int64_t config = -1)
+    uintptr_t stream_ptr, int64_t config = -1,
+    int64_t xs_w = 0, int64_t xs_h = 0, int64_t xs_d = 0, int64_t xs_n = 0,
+    int64_t os_w = 0, int64_t os_h = 0, int64_t os_d = 0, int64_t os_n = 0)
 {
+    // strides are element counts and index with int32 inside CUTLASS
+    for (int64_t s : {xs_w, xs_h, xs_d, xs_n, os_w, os_h, os_d, os_n}) {
+        if (s < 0 || s > INT32_MAX) throw std::invalid_argument("cutlass_fp16_conv3d: stride out of range");
+    }
     if (sd <= 0 || sh <= 0 || sw <= 0) {
         throw std::invalid_argument("cutlass_fp16_conv3d: strides must be positive");
     }
@@ -1749,45 +2105,89 @@ bool cutlass_fp16_conv3d(
         static_cast<int>(N), static_cast<int>(D), static_cast<int>(H), static_cast<int>(W), static_cast<int>(C),
         static_cast<int>(K), static_cast<int>(T), static_cast<int>(R), static_cast<int>(S),
         static_cast<int>(Z), static_cast<int>(P), static_cast<int>(Q),
-        static_cast<int>(sd), static_cast<int>(sh), static_cast<int>(sw), static_cast<int>(config), stream);
+        static_cast<int>(sd), static_cast<int>(sh), static_cast<int>(sw), static_cast<int>(config),
+        static_cast<int>(xs_w), static_cast<int>(xs_h), static_cast<int>(xs_d), static_cast<int>(xs_n),
+        static_cast<int>(os_w), static_cast<int>(os_h), static_cast<int>(os_d), static_cast<int>(os_n),
+        stream);
 }
 
 // Nanobind wrapper for the fused per-frame GroupNorm + SiLU + causal padding.
-// weight/bias empty -> pad only; workspace empty is fine in that case.
+// weight/bias empty -> pad only; stats empty -> computed here (workspace needed), else
+// the given per-frame (mean, rstd) normalize x, which may be a row strip of their frame.
 void group_norm_silu_pad3d(
     nb::ndarray<nb::device::cuda> x,
     nb::ndarray<nb::device::cuda> weight,
     nb::ndarray<nb::device::cuda> bias,
     nb::ndarray<nb::device::cuda> out,
     nb::ndarray<nb::device::cuda> workspace,
+    nb::ndarray<nb::device::cuda> stats,
     int64_t B, int64_t C, int64_t T, int64_t H, int64_t W,
     int64_t num_groups,
     float eps,
     int64_t left, int64_t right, int64_t top, int64_t bottom, int64_t front,
     bool silu,
+    bool zero_pad,
+    int64_t row_stride,
     int dtype_code,
     uintptr_t stream_ptr)
 {
     const bool norm = weight.size() > 0;
+    const bool given = stats.size() > 0;
+    if ((row_stride != -T && row_stride < W * C)) {
+        throw std::invalid_argument("group_norm_silu_pad3d: row stride is shorter than a row");
+    }
     if (norm && (static_cast<int64_t>(weight.size()) != C || static_cast<int64_t>(bias.size()) != C)) {
         throw std::invalid_argument("group_norm_silu_pad3d: weight and bias must have C elements");
+    }
+    if (given && static_cast<int64_t>(stats.size()) != 2 * B * T * num_groups) {
+        throw std::invalid_argument("group_norm_silu_pad3d: stats must hold B*T*num_groups (mean, rstd) pairs");
     }
     if (static_cast<int64_t>(x.size()) != B * C * T * H * W ||
         static_cast<int64_t>(out.size()) != B * C * (T + front) * (H + top + bottom) * (W + left + right)) {
         throw std::invalid_argument("group_norm_silu_pad3d: x/out sizes do not match the given shape");
     }
-    const int64_t chunks = (H * W + 1023) / 1024;
-    if (norm && static_cast<int64_t>(workspace.size()) < 2 * B * T * (chunks * C + num_groups)) {
+    const int64_t chunks = comfy::group_norm_chunks(B * T, C, H * W);
+    if (norm && !given && static_cast<int64_t>(workspace.size()) < 2 * B * T * (chunks * C + num_groups)) {
         throw std::invalid_argument("group_norm_silu_pad3d: workspace too small");
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     launch_group_norm_silu_pad3d(
         x.data(), norm ? weight.data() : nullptr, norm ? bias.data() : nullptr, out.data(),
-        workspace.size() > 0 ? workspace.data() : nullptr,
+        workspace.size() > 0 ? workspace.data() : nullptr, given ? stats.data() : nullptr,
         static_cast<int>(B), static_cast<int>(C), static_cast<int>(T), static_cast<int>(H), static_cast<int>(W),
         static_cast<int>(num_groups), eps,
         static_cast<int>(left), static_cast<int>(right), static_cast<int>(top), static_cast<int>(bottom),
-        static_cast<int>(front), silu, dtype_code, stream);
+        static_cast<int>(front), silu, zero_pad, row_stride, dtype_code, stream);
+}
+
+// Per-frame GroupNorm statistics into stats [B*T*num_groups] (mean, rstd) float2.
+// row_stride: elements between image rows, W * C for a packed NDHWC tensor.
+void group_norm_stats3d(
+    nb::ndarray<nb::device::cuda> x,
+    nb::ndarray<nb::device::cuda> workspace,
+    nb::ndarray<nb::device::cuda> stats,
+    int64_t B, int64_t C, int64_t T, int64_t H, int64_t W,
+    int64_t num_groups,
+    float eps,
+    int64_t row_stride,
+    int dtype_code,
+    uintptr_t stream_ptr)
+{
+    if (static_cast<int64_t>(x.size()) != B * C * T * H * W || (row_stride != -T && row_stride < W * C)) {
+        throw std::invalid_argument("group_norm_stats3d: x size or row stride does not match the given shape");
+    }
+    const int64_t chunks = comfy::group_norm_chunks(B * T, C, H * W);
+    if (static_cast<int64_t>(workspace.size()) < 2 * B * T * chunks * C) {
+        throw std::invalid_argument("group_norm_stats3d: workspace too small");
+    }
+    if (static_cast<int64_t>(stats.size()) != 2 * B * T * num_groups) {
+        throw std::invalid_argument("group_norm_stats3d: stats must hold B*T*num_groups (mean, rstd) pairs");
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    launch_group_norm_stats3d(
+        x.data(), workspace.data(), stats.data(),
+        static_cast<int>(B), static_cast<int>(C), static_cast<int>(T), static_cast<int>(H), static_cast<int>(W),
+        static_cast<int>(num_groups), eps, row_stride, dtype_code, stream);
 }
 
 // Python module definition
@@ -2056,6 +2456,9 @@ extern "C" {
         uint64_t seed,
         cudaStream_t stream);
 
+    int64_t memmove_flag_count(int64_t nbytes);
+    void launch_memmove(void* dst, const void* src, int64_t nbytes, void* flags, cudaStream_t stream);
+
     bool launch_w4a8_codebook_gemm_chunked(
         const void* xq,
         const void* weight,
@@ -2085,6 +2488,18 @@ extern "C" {
         const void* proj, void* conv_state, const void* conv_w, const void* conv_b,
         void* conv_out, void* conv_snaps,
         int64_t B, int64_t C, int64_t S, int64_t KS, int dtype_code, cudaStream_t stream);
+
+    bool launch_gated_delta_decode_deferred(
+        const void* x, const void* w_a, const void* w_b, const void* dt_bias, const void* g_decay,
+        const void* qkv_buf, void* gates_buf, void* sumsq_buf, const void* ctl,
+        void* state, void* out, const void* z, const void* norm_w, float eps,
+        int64_t B, int64_t Hv, int64_t Hk, int64_t S, int64_t DK, int64_t DV, int64_t C, int64_t Hd,
+        int64_t key_dim, float scale, int64_t ldz, int dtype_code, cudaStream_t stream);
+
+    bool launch_deltanet_conv_deferred(
+        const void* proj, void* proj_buf, void* conv_state, const void* conv_w, const void* conv_b,
+        void* qkv_buf, const void* ctl,
+        int64_t B, int64_t C, int64_t S, int64_t KS, int64_t ldp, int dtype_code, cudaStream_t stream);
 
     bool launch_w4a8_codebook_gemv(
         const void* xq,
@@ -2208,9 +2623,34 @@ extern "C" {
     void launch_flash_decode(
         const void* q, const void* k, const void* v, const int* kv_lengths,
         void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
-        int batch, int query_length, int heads, int kv_capacity, int num_splits,
+        int batch, int query_length, int heads, int head_dim, int kv_capacity, int num_splits,
         int64_t q_batch_stride, int64_t q_row_stride, int64_t q_head_stride,
         int64_t k_batch_stride, int64_t k_row_stride, int64_t k_head_stride,
+        cudaStream_t stream);
+
+    void launch_turing_tree_merge(const void*, const float*, const void*, const void*, const void*, const int*, void*,
+        int, int, int, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, int64_t, int, cudaStream_t);
+    void launch_turing_cache_decode(const void*, const void*, const void*, const int*, void*,
+        float*, float*, float*, int, int, int, int, int, int, int, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, bool, int, cudaStream_t);
+    void launch_flash_decode_gqa(
+        const void* q, const void* k, const void* v, const int* kv_lengths,
+        void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
+        int batch, int query_length, int heads, int kv_heads, int kv_capacity, int head_dim, int num_splits, bool causal, int window,
+        int64_t q_batch_stride, int64_t q_row_stride, int64_t q_head_stride,
+        int64_t k_batch_stride, int64_t k_row_stride, int64_t k_head_stride,
+        int64_t o_batch_stride, int64_t o_row_stride, int64_t o_head_stride,
+        cudaStream_t stream);
+
+    void launch_flash_decode_tree_merge(
+        const void* out, const float* lse, const void* q, const void* k, const void* v, const int* mask, void* merged,
+        int batch, int rows, int heads, int kv_heads,
+        int64_t q_batch_stride, int64_t q_head_stride, int64_t q_row_stride,
+        int64_t k_batch_stride, int64_t k_head_stride, int64_t k_row_stride,
+        int64_t v_batch_stride, int64_t v_head_stride, int64_t v_row_stride,
+        int64_t o_batch_stride, int64_t o_row_stride,
+        int64_t m_batch_stride, int64_t m_row_stride,
         cudaStream_t stream);
 
 }
@@ -3017,6 +3457,19 @@ void quantize_w4a8_convrot(
             "invalid launch config)");
 }
 
+void memmove_bytes(
+    nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> dst,
+    nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> src,
+    nb::ndarray<int32_t, nb::ndim<1>, nb::device::cuda> flags,
+    uintptr_t stream_ptr) {
+    const int64_t nbytes = dst.size();
+    if (src.size() != static_cast<size_t>(nbytes) || nbytes % 16 || dst.stride(0) != 1 || src.stride(0) != 1
+            || reinterpret_cast<uintptr_t>(dst.data()) % 16 || reinterpret_cast<uintptr_t>(src.data()) % 16
+            || flags.stride(0) != 1 || flags.size() < static_cast<size_t>(memmove_flag_count(nbytes)))
+        throw std::runtime_error("memmove: ranges must be equal, 16-byte aligned multiples of 16 bytes with enough flags");
+    launch_memmove(dst.data(), src.data(), nbytes, flags.data(), reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 static void validate_w4a8_codebook_gemm_contract(
     int64_t M, int64_t N, int64_t K,
     int64_t weight_khalf,
@@ -3677,20 +4130,21 @@ void flash_attention_decode(
     const int kv_capacity = k.shape(1);
     const int heads = k.shape(2);
     const int query_length = q.shape(0) / batch;
-    if (batch <= 0 || kv_capacity <= 0 || heads <= 0 || query_length <= 0 || q.shape(0) != batch * query_length || q.shape(1) != heads || q.shape(2) != 128) {
+    const int head_dim = q.shape(2);
+    if (batch <= 0 || kv_capacity <= 0 || heads <= 0 || query_length <= 0 || q.shape(0) != batch * query_length || q.shape(1) != heads || (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
         throw std::runtime_error("Invalid Flash Attention decode dimensions");
     }
-    if (v.shape(0) != batch || v.shape(1) != kv_capacity || v.shape(2) != heads || v.shape(3) != 128 || k.shape(3) != 128) {
+    if (v.shape(0) != batch || v.shape(1) != kv_capacity || v.shape(2) != heads || v.shape(3) != head_dim || k.shape(3) != head_dim) {
         throw std::runtime_error("Flash Attention k/v shape mismatch");
     }
-    if (output.shape(0) != q.shape(0) || output.shape(1) != heads || output.shape(2) != 128 || kv_lengths.size() != static_cast<size_t>(batch)) {
+    if (output.shape(0) != q.shape(0) || output.shape(1) != heads || output.shape(2) != head_dim || kv_lengths.size() != static_cast<size_t>(batch)) {
         throw std::runtime_error("Flash Attention output or length shape mismatch");
     }
     if (map_dtype_to_code(q.dtype()) != 2 || map_dtype_to_code(k.dtype()) != 2 || map_dtype_to_code(v.dtype()) != 2 || map_dtype_to_code(output.dtype()) != 2) {
         throw std::runtime_error("Flash Attention tensors must have bfloat16 dtype");
     }
     const size_t lse_size = static_cast<size_t>(batch) * heads * query_length;
-    if (softmax_lse.size() != lse_size || num_splits < 1 || num_splits > 32 || (num_splits > 1 && (softmax_lse_accum.size() != lse_size * num_splits || output_accum.size() != lse_size * 128 * num_splits))) {
+    if (softmax_lse.size() != lse_size || num_splits < 1 || num_splits > 32 || (num_splits > 1 && (softmax_lse_accum.size() != lse_size * num_splits || output_accum.size() != lse_size * head_dim * num_splits))) {
         throw std::runtime_error("Invalid Flash Attention split workspace");
     }
     if (k.stride(0) != v.stride(0) || k.stride(1) != v.stride(1) || k.stride(2) != v.stride(2) || k.stride(3) != 1 || v.stride(3) != 1 || q.stride(2) != 1 || output.stride(2) != 1) {
@@ -3701,9 +4155,151 @@ void flash_attention_decode(
         q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
         num_splits > 1 ? softmax_lse_accum.data() : nullptr,
         num_splits > 1 ? output_accum.data() : nullptr,
-        batch, query_length, heads, kv_capacity, num_splits,
+        batch, query_length, heads, head_dim, kv_capacity, num_splits,
         q.stride(0) * query_length, q.stride(0), q.stride(1),
         k.stride(0), k.stride(1), k.stride(2), reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+// GQA decode attention, bottom-right causal over kv_lengths[b] slots:
+// q [B, H, S, D], k/v [B, Hk, capacity, D], output [B, S, H*D] (contiguous).
+template<bool Turing>
+void flash_attention_decode_gqa(
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> q,
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> v,
+    nb::ndarray<int32_t, nb::ndim<1>, nb::device::cuda> kv_lengths,
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> output,
+    nb::ndarray<float, nb::device::cuda> softmax_lse,
+    nb::ndarray<float, nb::device::cuda> softmax_lse_accum,
+    nb::ndarray<float, nb::device::cuda> output_accum,
+    int num_splits,
+    bool causal,
+    uintptr_t stream_ptr,
+    int window) {
+    const int64_t kHeadDim = q.shape(3);
+    const int64_t batch = q.shape(0), heads = q.shape(1), query_length = q.shape(2);
+    const int64_t kv_heads = k.shape(1), kv_capacity = k.shape(2);
+    if (window < 0 || window > kv_capacity || (window > 0 && causal && window + query_length - 1 > kv_capacity)) {
+        throw std::runtime_error("Ring decode requires capacity >= window + query_length - 1");
+    }
+    if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 || heads % kv_heads != 0 || kv_capacity <= 0 || (kHeadDim != 128 && kHeadDim != 256 && (!Turing || kHeadDim != 64))) {
+        throw std::runtime_error("Invalid Flash Attention GQA decode dimensions");
+    }
+    if (k.shape(0) != batch || k.shape(3) != kHeadDim || v.shape(0) != batch || v.shape(1) != kv_heads || v.shape(2) != kv_capacity || v.shape(3) != kHeadDim) {
+        throw std::runtime_error("Flash Attention GQA k/v shape mismatch");
+    }
+    if (output.shape(0) != batch || output.shape(1) != query_length || output.shape(2) != heads * kHeadDim || kv_lengths.size() != static_cast<size_t>(batch)) {
+        throw std::runtime_error("Flash Attention GQA output or length shape mismatch");
+    }
+    const int dtype = map_dtype_to_code(q.dtype());
+    if ((Turing ? (dtype != 0 && dtype != 1) : dtype != 2) ||
+        q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != output.dtype()) {
+        throw std::runtime_error(Turing ? "Turing cache decode requires matching float16 or float32 inputs"
+                                       : "Flash Attention tensors must have bfloat16 dtype");
+    }
+    const size_t lse_size = static_cast<size_t>(batch) * heads * query_length;
+    if (softmax_lse.size() != lse_size || num_splits < 1 || num_splits > 32 || (num_splits > 1 && (softmax_lse_accum.size() != lse_size * num_splits || output_accum.size() != lse_size * kHeadDim * num_splits))) {
+        throw std::runtime_error("Invalid Flash Attention split workspace");
+    }
+    if (k.stride(0) != v.stride(0) || k.stride(1) != v.stride(1) || k.stride(2) != v.stride(2) || k.stride(3) != 1 || v.stride(3) != 1 || q.stride(3) != 1
+        || output.stride(2) != 1 || output.stride(1) != heads * kHeadDim || output.stride(0) != query_length * heads * kHeadDim) {
+        throw std::runtime_error("Unsupported Flash Attention tensor strides");
+    }
+
+    if constexpr (Turing) {
+        if (window != 0) throw std::runtime_error("Turing ring decode is not supported");
+        if (heads * query_length > 65535 || batch > 65535 || kv_lengths.stride(0) != 1 ||
+            softmax_lse.ndim() != 1 || softmax_lse.stride(0) != 1 ||
+            (num_splits > 1 && (softmax_lse_accum.ndim() != 1 || softmax_lse_accum.stride(0) != 1 ||
+                               output_accum.ndim() != 1 || output_accum.stride(0) != 1)))
+            throw std::runtime_error("Unsupported Turing cache decode launch or workspace layout");
+        launch_turing_cache_decode(q.data(), k.data(), v.data(), kv_lengths.data(), output.data(),
+            softmax_lse.data(), softmax_lse_accum.data(), output_accum.data(),
+            batch, heads, kv_heads, query_length, kv_capacity, kHeadDim, num_splits,
+            q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+            causal, dtype, reinterpret_cast<cudaStream_t>(stream_ptr));
+        return;
+    }
+    const int64_t groups = heads / kv_heads;
+    if (query_length == 1) {
+        // Every group head of a kv head attends the same slots: fold the groups into query rows
+        // so K/V stream once per kv head. q [B, H, 1, D] viewed as [B, Hk, G, D]; output rows are
+        // already [B, 1, (Hk, G, D)].
+        launch_flash_decode_gqa(
+            q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
+            num_splits > 1 ? softmax_lse_accum.data() : nullptr,
+            num_splits > 1 ? output_accum.data() : nullptr,
+            static_cast<int>(batch), static_cast<int>(groups), static_cast<int>(kv_heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), static_cast<int>(kHeadDim), num_splits, false, window,
+            q.stride(0), q.stride(1), groups * q.stride(1),
+            k.stride(0), k.stride(2), k.stride(1),
+            output.stride(0), kHeadDim, groups * kHeadDim, reinterpret_cast<cudaStream_t>(stream_ptr));
+        return;
+    }
+    launch_flash_decode_gqa(
+        q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
+        num_splits > 1 ? softmax_lse_accum.data() : nullptr,
+        num_splits > 1 ? output_accum.data() : nullptr,
+        static_cast<int>(batch), static_cast<int>(query_length), static_cast<int>(heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), static_cast<int>(kHeadDim), num_splits, causal, window,
+        q.stride(0), q.stride(2), q.stride(1),
+        k.stride(0), k.stride(2), k.stride(1),
+        output.stride(0), output.stride(1), kHeadDim, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+// Verify-tree merge: out [B, S, H*256] and lse [B, H, S] come from a prefix-only
+// flash_attention_decode_gqa (causal = false) over the S verify rows; q [B, H, S, 256] and
+// k/v [B, Hk, S, 256] are the rows' own rotated query/key/value and mask [S] the rows each
+// row must fold in (bit t = row t). merged [B, S, H*256] receives the result.
+template<bool Turing>
+void flash_attention_decode_tree_merge(
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> out,
+    nb::ndarray<float, nb::ndim<3>, nb::device::cuda> lse,
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> q,
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> v,
+    nb::ndarray<int32_t, nb::ndim<1>, nb::device::cuda> mask,
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> merged,
+    uintptr_t stream_ptr) {
+    constexpr int64_t kHeadDim = 256;
+    const int64_t batch = q.shape(0), heads = q.shape(1), rows = q.shape(2);
+    const int64_t kv_heads = k.shape(1);
+    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 16 || kv_heads <= 0 || heads % kv_heads != 0
+        || q.shape(3) != kHeadDim || k.shape(0) != batch || k.shape(2) != rows || k.shape(3) != kHeadDim
+        || v.shape(0) != batch || v.shape(1) != kv_heads || v.shape(2) != rows || v.shape(3) != kHeadDim
+        || mask.shape(0) != rows)
+        throw std::runtime_error("Tree merge shape mismatch");
+    if (out.shape(0) != batch || out.shape(1) != rows || out.shape(2) != heads * kHeadDim
+        || merged.shape(0) != batch || merged.shape(1) != rows || merged.shape(2) != heads * kHeadDim
+        || lse.shape(0) != batch || lse.shape(1) != heads || lse.shape(2) != rows)
+        throw std::runtime_error("Tree merge output or lse shape mismatch");
+    const int dtype = map_dtype_to_code(q.dtype());
+    if ((Turing ? (dtype != 0 && dtype != 1) : dtype != 2) ||
+        q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != out.dtype() || q.dtype() != merged.dtype())
+        throw std::runtime_error(Turing ? "Turing tree merge requires matching float16 or float32 inputs"
+                                       : "Tree merge tensors must have bfloat16 dtype");
+    if (q.stride(3) != 1 || k.stride(3) != 1 || v.stride(3) != 1 || out.stride(2) != 1 || merged.stride(2) != 1
+        || out.stride(1) != heads * kHeadDim || merged.stride(1) != heads * kHeadDim)
+        throw std::runtime_error("Unsupported tree merge strides");
+    need_contiguous(mask, "flash_attention_decode_tree_merge", "mask");
+    if constexpr (Turing) {
+        need_contiguous(lse, "turing_tree_merge", "lse");
+        launch_turing_tree_merge(
+        out.data(), lse.data(), q.data(), k.data(), v.data(), mask.data(), merged.data(),
+        static_cast<int>(batch), static_cast<int>(rows), static_cast<int>(heads), static_cast<int>(kv_heads),
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2),
+        out.stride(0), out.stride(1), merged.stride(0), merged.stride(1),
+        dtype, reinterpret_cast<cudaStream_t>(stream_ptr));
+        return;
+    }
+    launch_flash_decode_tree_merge(
+        out.data(), lse.data(), q.data(), k.data(), v.data(), mask.data(), merged.data(),
+        static_cast<int>(batch), static_cast<int>(rows), static_cast<int>(heads), static_cast<int>(kv_heads),
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2),
+        out.stride(0), out.stride(1), merged.stride(0), merged.stride(1),
+        reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 bool gated_delta_decode_fused(
@@ -3802,8 +4398,108 @@ bool deltanet_conv_step(
         conv_out.data(), snaps, B, C, S, KS, dtype_code, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+constexpr int kDeferredSlots = 16;
+
+bool gated_delta_decode_deferred(
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> x,              // [B, S, Hd]
+    nb::ndarray<nb::ndim<2>, nb::device::cuda> w_a,            // [Hv, Hd]
+    nb::ndarray<nb::ndim<2>, nb::device::cuda> w_b,            // [Hv, Hd]
+    nb::ndarray<float, nb::ndim<1>, nb::device::cuda> dt_bias, // [Hv]
+    nb::ndarray<float, nb::ndim<1>, nb::device::cuda> g_decay, // [Hv]
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> qkv_buf,        // [2, B, C, 8] conv+silu output
+    nb::ndarray<float, nb::ndim<5>, nb::device::cuda> gates_buf,   // [2, B, 8, Hv, 2]
+    nb::ndarray<float, nb::ndim<5>, nb::device::cuda> sumsq_buf,   // [2, B, 8, Hk, 2]
+    nb::ndarray<int32_t, nb::ndim<1>, nb::device::cuda> ctl,   // {pending, parity, slot[8], parent[8], prog[8]}
+    nb::ndarray<float, nb::ndim<4>, nb::device::cuda> state,   // [B, Hv, DK, DV]
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> out,            // [B, S, Hv, DV]
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> z,              // [B, S, Hv*DV] norm gate
+    nb::ndarray<nb::ndim<1>, nb::device::cuda> norm_w,         // [DV]
+    double eps,
+    int64_t key_dim, int64_t num_key_heads, double scale, uintptr_t stream_ptr) {
+    const char* who = "gated_delta_decode_deferred";
+    const int64_t B = x.shape(0), S = x.shape(1), Hd = x.shape(2);
+    const int64_t C = qkv_buf.shape(2);
+    const int64_t Hv = state.shape(1), DK = state.shape(2), DV = state.shape(3);
+    const int dtype_code = map_dtype_to_code(x.dtype());
+    if (dtype_code < 0 || dtype_code > 2 || map_dtype_to_code(qkv_buf.dtype()) != dtype_code
+        || map_dtype_to_code(w_a.dtype()) != dtype_code || map_dtype_to_code(w_b.dtype()) != dtype_code
+        || map_dtype_to_code(out.dtype()) != dtype_code || map_dtype_to_code(z.dtype()) != dtype_code
+        || map_dtype_to_code(norm_w.dtype()) != dtype_code)
+        throw std::runtime_error(std::string(who) + ": x, w_a, w_b, qkv_buf, z, norm_w and out must share a fp32/fp16/bf16 dtype");
+    if (w_a.shape(0) != Hv || w_a.shape(1) != Hd
+        || w_b.shape(0) != Hv || w_b.shape(1) != Hd || dt_bias.shape(0) != Hv || g_decay.shape(0) != Hv
+        || state.shape(0) != B || out.shape(0) != B || out.shape(1) != S || out.shape(2) != Hv || out.shape(3) != DV
+        || z.shape(0) != B || z.shape(1) != S || z.shape(2) != Hv * DV || norm_w.shape(0) != DV
+        || num_key_heads <= 0 || Hv % num_key_heads != 0 || C < 2 * key_dim + Hv * DV
+        || key_dim != num_key_heads * DK
+        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(3) != kDeferredSlots
+        || gates_buf.shape(0) != 2 || gates_buf.shape(1) != B || gates_buf.shape(2) != kDeferredSlots || gates_buf.shape(3) != Hv || gates_buf.shape(4) != 2
+        || sumsq_buf.shape(0) != 2 || sumsq_buf.shape(1) != B || sumsq_buf.shape(2) != kDeferredSlots || sumsq_buf.shape(3) != num_key_heads || sumsq_buf.shape(4) != 2
+        || ctl.shape(0) != 2 + 3 * kDeferredSlots)
+        throw std::runtime_error(std::string(who) + ": shape mismatch");
+    need_contiguous(x, who, "x");
+    need_contiguous(w_a, who, "w_a");
+    need_contiguous(w_b, who, "w_b");
+    need_contiguous(dt_bias, who, "dt_bias");
+    need_contiguous(g_decay, who, "g_decay");
+    need_contiguous(qkv_buf, who, "qkv_buf");
+    need_contiguous(gates_buf, who, "gates_buf");
+    need_contiguous(sumsq_buf, who, "sumsq_buf");
+    need_contiguous(ctl, who, "ctl");
+    need_contiguous(state, who, "state");
+    need_contiguous(out, who, "out");
+    const int64_t ldz = row_stride_3d(z, who, "z");
+    need_contiguous(norm_w, who, "norm_w");
+    return launch_gated_delta_decode_deferred(
+        x.data(), w_a.data(), w_b.data(), dt_bias.data(), g_decay.data(),
+        qkv_buf.data(), gates_buf.data(), sumsq_buf.data(), ctl.data(),
+        state.data(), out.data(), z.data(), norm_w.data(), static_cast<float>(eps),
+        B, Hv, num_key_heads, S, DK, DV, C, Hd, key_dim, static_cast<float>(scale), ldz, dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+bool deltanet_conv_deferred(
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> proj,        // [B, S, C]
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> proj_buf,    // [2, B, 8, C]
+    nb::ndarray<nb::ndim<3>, nb::device::cuda> conv_state,  // [B, C, KS-1] in/out
+    nb::ndarray<nb::ndim<2>, nb::device::cuda> conv_w,      // [C, KS]
+    std::optional<nb::ndarray<nb::ndim<1>, nb::device::cuda>> conv_b,  // [C]
+    nb::ndarray<nb::ndim<4>, nb::device::cuda> qkv_buf,     // [2, B, C, 8]
+    nb::ndarray<int32_t, nb::ndim<1>, nb::device::cuda> ctl,   // {pending, parity, slot[8], parent[8], prog[8]}
+    uintptr_t stream_ptr) {
+    const char* who = "deltanet_conv_deferred";
+    const int64_t B = proj.shape(0), S = proj.shape(1), C = proj.shape(2);
+    const int64_t L = conv_state.shape(2), KS = conv_w.shape(1);
+    const int dtype_code = map_dtype_to_code(proj.dtype());
+    if (dtype_code < 0 || dtype_code > 2 || map_dtype_to_code(conv_state.dtype()) != dtype_code
+        || map_dtype_to_code(conv_w.dtype()) != dtype_code || map_dtype_to_code(qkv_buf.dtype()) != dtype_code
+        || map_dtype_to_code(proj_buf.dtype()) != dtype_code
+        || (conv_b.has_value() && map_dtype_to_code(conv_b->dtype()) != dtype_code))
+        throw std::runtime_error(std::string(who) + ": all tensors must share a fp32/fp16/bf16 dtype");
+    if (conv_state.shape(0) != B || conv_state.shape(1) != C || L != KS - 1 || conv_w.shape(0) != C
+        || proj_buf.shape(0) != 2 || proj_buf.shape(1) != B || proj_buf.shape(2) != kDeferredSlots || proj_buf.shape(3) != C
+        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(2) != C || qkv_buf.shape(3) != kDeferredSlots
+        || ctl.shape(0) != 2 + 3 * kDeferredSlots
+        || (conv_b.has_value() && conv_b->shape(0) != C))
+        throw std::runtime_error(std::string(who) + ": shape mismatch");
+    const int64_t ldp = row_stride_3d(proj, who, "proj");
+    need_contiguous(proj_buf, who, "proj_buf");
+    need_contiguous(conv_state, who, "conv_state");
+    need_contiguous(conv_w, who, "conv_w");
+    need_contiguous(qkv_buf, who, "qkv_buf");
+    need_contiguous(ctl, who, "ctl");
+    if (conv_b.has_value())
+        need_contiguous(*conv_b, who, "conv_b");
+    return launch_deltanet_conv_deferred(
+        proj.data(), proj_buf.data(), conv_state.data(), conv_w.data(), conv_b.has_value() ? conv_b->data() : nullptr,
+        qkv_buf.data(), ctl.data(), B, C, S, KS, ldp, dtype_code, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void register_int8_decode(nb::module_& m);
+
 NB_MODULE(_C, m) {
     m.doc() = "dinkster_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
+    register_int8_decode(m);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",
@@ -4062,6 +4758,10 @@ NB_MODULE(_C, m) {
           nb::arg("rotated"), nb::arg("codebook"), nb::arg("packed"), nb::arg("s_rel"),
           nb::arg("s_channel"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"));
 
+    m.def("memmove", &memmove_bytes,
+          "Overlap-safe byte move; flags is zeroed int32 scratch of nbytes // 65536 + 2 entries",
+          nb::arg("dst"), nb::arg("src"), nb::arg("flags"), nb::arg("stream_ptr"));
+
     m.def("w4a8_codebook_gemm_chunked", &w4a8_codebook_gemm_chunked,
           "Chunked fused W4A8: per-chunk codebook+s_rel dequant -> L2-hot int8 -> strided int8 GEMM",
           nb::arg("xq"), nb::arg("weight"), nb::arg("s_rel"), nb::arg("codebook").none(),
@@ -4274,6 +4974,9 @@ NB_MODULE(_C, m) {
           nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"));
 
+    m.def("sage_prepare_key_mask", &sage_prepare_key_mask,
+          nb::arg("mask"), nb::arg("packed"), nb::arg("stream_ptr"));
+
     m.def("sage_sdpa_quantize", &sage_sdpa_quantize,
           "Prequantize Q/K/V for split pure-INT8 SDPA",
           nb::arg("q"),
@@ -4303,7 +5006,7 @@ NB_MODULE(_C, m) {
           nb::arg("sm_scale"),
           nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"),
-          nb::arg("attn_mask") = nb::none());
+          nb::arg("attn_mask"));
 
     m.def("sage_sdpa", &sage_sdpa,
           "Fused pure-INT8 SDPA: quant_qk + quant_v + attention in one call",
@@ -4322,8 +5025,15 @@ NB_MODULE(_C, m) {
           nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"),
           nb::arg("anchor_indices_ptr"),
-          nb::arg("attn_mask") = nb::none(),
-          nb::arg("cta_k") = 0);
+          nb::arg("attn_mask"),
+          nb::arg("cta_k"));
+
+    m.attr("sage_sdpa_fp32_output") = true;
+    m.def("sage_sdpa_workspace", &sage_sdpa_workspace,
+          "Run INT8 attention with a single allocator-owned byte workspace",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("o"), nb::arg("scratch"),
+          nb::arg("scale"), nb::arg("input_code"), nb::arg("output_code"),
+          nb::arg("stream"), nb::arg("mask"), nb::arg("cta_k"));
 
     m.def("svdquant_quantize_w4a4", &svdquant_quantize_w4a4,
           "SVDQuant W4A4: smooth + int4 quantize (LoRA-down is external). "
@@ -4375,6 +5085,14 @@ NB_MODULE(_C, m) {
           nb::arg("causal_t"), nb::arg("causal_h"), nb::arg("causal_w"),
           nb::arg("scale"), nb::arg("dtype_code"), nb::arg("stream_ptr"));
 
+    m.def("window_attention", &window_attention,
+          "Window attention over stacked key planes (per-plane windows, GQA)",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"),
+          nb::arg("batch"), nb::arg("tq"), nb::arg("tk"), nb::arg("h_size"), nb::arg("w_size"),
+          nb::arg("num_heads"), nb::arg("kv_heads"), nb::arg("head_dim"),
+          nb::arg("kh"), nb::arg("kw"), nb::arg("temporal_window"), nb::arg("clamp"),
+          nb::arg("scale"), nb::arg("dtype_code"), nb::arg("stream_ptr"));
+
     m.def("gated_delta_decode_fused", &gated_delta_decode_fused,
           "GatedDeltaNet decode with gate projections, gate math and q/k normalization folded in",
           nb::arg("mixed_qkv"), nb::arg("x"), nb::arg("w_a"), nb::arg("w_b"), nb::arg("dt_bias"), nb::arg("g_decay"),
@@ -4387,12 +5105,29 @@ NB_MODULE(_C, m) {
           nb::arg("proj"), nb::arg("conv_state"), nb::arg("conv_w"), nb::arg("conv_b") = nb::none(),
           nb::arg("conv_out"), nb::arg("conv_snaps") = nb::none(), nb::arg("stream_ptr"));
 
+    m.def("gated_delta_decode_deferred", &gated_delta_decode_deferred,
+          "GatedDeltaNet decode with gate projections and q/k normalization folded in; "
+          "replays the previous step's accepted tokens before committing the state",
+          nb::arg("x"), nb::arg("w_a"), nb::arg("w_b"), nb::arg("dt_bias"), nb::arg("g_decay"),
+          nb::arg("qkv_buf"), nb::arg("gates_buf"), nb::arg("sumsq_buf"), nb::arg("ctl"),
+          nb::arg("state"), nb::arg("out"), nb::arg("z"), nb::arg("norm_w"), nb::arg("eps"),
+          nb::arg("key_dim"), nb::arg("num_key_heads"), nb::arg("scale"), nb::arg("stream_ptr"));
+
+    m.def("deltanet_conv_deferred", &deltanet_conv_deferred,
+          "Depthwise causal conv decode step with silu; commits the previous step's accepted window first",
+          nb::arg("proj"), nb::arg("proj_buf"), nb::arg("conv_state"), nb::arg("conv_w"), nb::arg("conv_b") = nb::none(),
+          nb::arg("qkv_buf"), nb::arg("ctl"), nb::arg("stream_ptr"));
+
+#define SOL_LIST(hd, name) hd,
+    m.attr("sol_attn_head_dims") = nb::make_tuple(SOL_WIDTHS(SOL_LIST, _) 128);   // the widths built in
+#undef SOL_LIST
     m.def("sol_attn_plan", &sol_attn_plan_py,
           "Workspace dims, slot byte offsets and total bytes for this shape and token budget",
-          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("token_aug") = 0);
+          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("token_aug") = 0,
+          nb::arg("key_len") = -1, nb::arg("head_dim") = 128);
 
     m.def("sol_attn", &sol_attn,
-          "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim 128)",
+          "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim in sol_attn_head_dims)",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"),
           nb::arg("workspace"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
@@ -4402,19 +5137,42 @@ NB_MODULE(_C, m) {
           nb::arg("sink_q_start"), nb::arg("sink_q_end"),
           nb::arg("stream_ptr"),
           nb::arg("key_bias") = nb::none(),
-          nb::arg("threshold") = nb::none(),
           nb::arg("block_len") = nb::none(),
-          nb::arg("tail") = true, nb::arg("token_aug") = 0);
+          nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
 
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"),
-          nb::arg("num_heads"), nb::arg("stream_ptr"), nb::arg("token_aug") = 0);
+          nb::arg("num_heads"), nb::arg("stream_ptr"), nb::arg("token_aug") = 0, nb::arg("head_dim") = 128);
     m.def("sol_producer_chunk", &sol_producer_chunk_py,
           nb::arg("workspace"), nb::arg("qkv"), nb::arg("fab"), nb::arg("qw"),
           nb::arg("kw"), nb::arg("kmean"), nb::arg("vscale"),
           nb::arg("rope_eps"), nb::arg("rot_dim"), nb::arg("t0"), nb::arg("m"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
-          nb::arg("stream_ptr"), nb::arg("block_len") = nb::none(), nb::arg("token_aug") = 0);
+          nb::arg("stream_ptr"), nb::arg("block_len") = nb::none(), nb::arg("token_aug") = 0,
+          nb::arg("split_half") = true, nb::arg("staging") = nb::none(), nb::arg("head_dim") = 128);
+    m.def("sol_group_features", &sol_group_features_py,
+          "Sol-Attn producer path: row-order planner features of the staged int8 keys",
+          nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
+          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"), nb::arg("nblocks"),
+          nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
+    m.def("sol_key_basis", &sol_key_basis_py,
+          "Sol-Attn row-order planner: the map from keys to grouping features, from int8 queries and keys",
+          nb::arg("q8"), nb::arg("k8"), nb::arg("kmean"), nb::arg("scratch"), nb::arg("dir8"), nb::arg("dsc"),
+          nb::arg("doff"), nb::arg("stream_ptr"));
+    m.def("sol_group_top", &sol_group_top_py,
+          "Sol-Attn row-order planner: up to five levels of the grouping tree, src (None: the identity) -> dst",
+          nb::arg("feat"), nb::arg("src").none(), nb::arg("dst"), nb::arg("scratch"), nb::arg("size"),
+          nb::arg("levels"), nb::arg("stream_ptr"));
+    m.def("sol_group_leaves", &sol_group_leaves_py,
+          "Sol-Attn row-order planner: the last levels of the grouping tree, perm (None: the identity) -> order",
+          nb::arg("feat"), nb::arg("perm").none(), nb::arg("order"), nb::arg("start"), nb::arg("size"),
+          nb::arg("stored"), nb::arg("stream_ptr"));
+    m.def("sol_attn_reorder", &sol_attn_reorder_py,
+          "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",
+          nb::arg("workspace"), nb::arg("staging"), nb::arg("order"), nb::arg("kmean"), nb::arg("vscale"),
+          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("stream_ptr"),
+          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0, nb::arg("head_dim") = 128);
     m.def("sol_attn_core", &sol_attn_core_py,
           nb::arg("workspace"), nb::arg("out"), nb::arg("vscale"),
           nb::arg("kmean_next"), nb::arg("vamax_out"),
@@ -4422,30 +5180,55 @@ NB_MODULE(_C, m) {
           nb::arg("tau"), nb::arg("scale"),
           nb::arg("sink_start"), nb::arg("sink_end"),
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
-          nb::arg("threshold") = nb::none(),
           nb::arg("block_len") = nb::none(),
-          nb::arg("tail") = true, nb::arg("token_aug") = 0);
+          nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("order") = nb::none(),
+          nb::arg("topk_count") = -1, nb::arg("head_dim") = 128);
 
     m.def("flash_attention_decode", &flash_attention_decode,
           "Flash Attention decode over a fixed-capacity variable-length KV cache",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
           nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
           nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("stream_ptr"));
+    m.def("turing_cache_decode", &flash_attention_decode_gqa<true>,
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
+          nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
+          nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"),
+          nb::arg("window") = 0);
+    m.def("flash_attention_decode_gqa", &flash_attention_decode_gqa<false>,
+          "GQA decode attention (head_dim 256) over a [batch, kv_heads, capacity, 256] cache; causal = the verify staircase",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
+          nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
+          nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"),
+          nb::arg("window") = 0);
+
+    m.def("turing_tree_merge", &flash_attention_decode_tree_merge<true>);
+    m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge<false>,
+          "Fold a verify tree's own rows into a prefix-only GQA decode result using its log-sum-exp",
+          nb::arg("out"), nb::arg("lse"), nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("mask"),
+          nb::arg("merged"), nb::arg("stream_ptr"));
 
     m.def("cutlass_fp16_conv3d", &cutlass_fp16_conv3d,
           "fp16-accumulate NDHWC conv3d with fused bias/residual; false when declined",
           nb::arg("x"), nb::arg("w"), nb::arg("bias"), nb::arg("residual"), nb::arg("out"),
           nb::arg("N"), nb::arg("D"), nb::arg("H"), nb::arg("W"), nb::arg("C"),
           nb::arg("K"), nb::arg("T"), nb::arg("R"), nb::arg("S"),
-          nb::arg("sd"), nb::arg("sh"), nb::arg("sw"), nb::arg("stream_ptr"), nb::arg("config") = -1);
+          nb::arg("sd"), nb::arg("sh"), nb::arg("sw"), nb::arg("stream_ptr"), nb::arg("config") = -1,
+          nb::arg("xs_w") = 0, nb::arg("xs_h") = 0, nb::arg("xs_d") = 0, nb::arg("xs_n") = 0,
+          nb::arg("os_w") = 0, nb::arg("os_h") = 0, nb::arg("os_d") = 0, nb::arg("os_n") = 0);
 
     m.def("group_norm_silu_pad3d", &group_norm_silu_pad3d,
           "Per-frame GroupNorm + SiLU + causal conv padding, NDHWC",
-          nb::arg("x"), nb::arg("weight"), nb::arg("bias"), nb::arg("out"), nb::arg("workspace"),
+          nb::arg("x"), nb::arg("weight"), nb::arg("bias"), nb::arg("out"), nb::arg("workspace"), nb::arg("stats"),
           nb::arg("B"), nb::arg("C"), nb::arg("T"), nb::arg("H"), nb::arg("W"),
           nb::arg("num_groups"), nb::arg("eps"),
           nb::arg("left"), nb::arg("right"), nb::arg("top"), nb::arg("bottom"), nb::arg("front"),
-          nb::arg("silu"), nb::arg("dtype_code"), nb::arg("stream_ptr"));
+          nb::arg("silu"), nb::arg("zero_pad"), nb::arg("row_stride"), nb::arg("dtype_code"), nb::arg("stream_ptr"));
+
+    m.def("group_norm_stats3d", &group_norm_stats3d,
+          "Per-frame GroupNorm (mean, rstd) statistics, NDHWC input",
+          nb::arg("x"), nb::arg("workspace"), nb::arg("stats"),
+          nb::arg("B"), nb::arg("C"), nb::arg("T"), nb::arg("H"), nb::arg("W"),
+          nb::arg("num_groups"), nb::arg("eps"), nb::arg("row_stride"), nb::arg("dtype_code"), nb::arg("stream_ptr"));
 
     m.def("adaln", &adaln,
           "Fused AdaLN: layernorm(x) * (1 + scale) + shift",
