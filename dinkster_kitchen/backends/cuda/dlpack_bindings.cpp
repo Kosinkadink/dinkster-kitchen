@@ -19,10 +19,12 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include "cublaslt_runtime.h"
 #include "group_norm_config.h"
@@ -197,6 +199,9 @@ extern "C" {
         int64_t sb, int64_t sh, int64_t sn,
         int input_dtype_code, cudaStream_t stream);
 
+    void launch_ring_ck(int8_t*, int8_t*, int8_t*, float*, float*, float*, const int*,
+        const void*, const void*, void*, float*, int, int, int, int, int, int,
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, cudaStream_t);
     void launch_sage_expand_bf16(const void*, float*, size_t, cudaStream_t);
     bool launch_sage_attn_kernel(
         const void* q, const void* k, const void* v, void* o,
@@ -3062,6 +3067,12 @@ extern "C" {
         int output_dtype_code,
         cudaStream_t stream);
 
+    void launch_ring_partial(const void*, const void*, const void*, void*, float*,
+        int, int, int, int, float, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, cudaStream_t);
+    void launch_ring_update(float*, float*, const void*, const float*, void*,
+        int, int, int, bool, int64_t, int64_t, int64_t, int64_t, cudaStream_t);
+
     void launch_flash_decode(
         const void* q, const void* k, const void* v, const int* kv_lengths,
         void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
@@ -4891,6 +4902,151 @@ void dequantize_int8_convrot_weight(
         stream);
 }
 
+using RingRows = nb::ndarray<nb::ndim<4>, nb::device::cuda>;
+using RingLse = nb::ndarray<float, nb::ndim<3>, nb::c_contig, nb::device::cuda>;
+using RingScratch = nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cuda>;
+
+// One allocation per call. The kernel writes log2 mass straight to the final
+// LSE tensor, so conversion to natural log needs no extra row buffer.
+struct RingCkLayout {
+    size_t tile, padded, k, v, qs, ks, vs, anchors, bytes;
+
+    RingCkLayout(size_t b, size_t h, size_t s, size_t n) {
+        if (!b || !h || !s || !n || b > 65535 || h > 65535 ||
+            s > INT_MAX / 128 / b / h || n > INT_MAX / 128 / b / h)
+            throw nb::value_error("Invalid CK Ring dimensions");
+        const size_t bh = b * h;
+        tile = n > 1024 ? 128 : 64;
+        padded = (n + tile - 1) / tile * tile;
+        if (padded > INT_MAX / 128 / bh) throw nb::value_error("CK Ring values too large");
+        auto align = [](size_t size) { return (size + 255) & ~size_t(255); };
+        k = align(bh * s * 128);
+        v = k + align(bh * n * 128);
+        qs = v + align(bh * padded * 128);
+        ks = qs + align(bh * ((s + 127) / 128) * 32 * sizeof(float));
+        vs = ks + align(bh * (padded / tile) * 4 * sizeof(float));
+        anchors = vs + align(bh * 128 * sizeof(float));
+        bytes = anchors + bh * sizeof(int);
+    }
+};
+
+static void ring_partial(RingRows q, RingRows k, RingRows v,
+                         nb::ndarray<nb::ndim<4>, nb::c_contig, nb::device::cuda> out, std::optional<RingLse> lse,
+                         float scale, uintptr_t stream, std::optional<RingScratch> scratch) {
+    const auto b = q.shape(0), h = q.shape(1), s = q.shape(2), n = k.shape(2);
+    if (!b || !h || !s || !n || b > 65535 || h > 65535 || s > INT_MAX / 128 / b / h ||
+        n > INT_MAX / 128 / b / h || v.shape(2) != n || scale != 0.08838834764831845f ||
+        (scratch && !lse) || (lse && (lse->shape(0) != b || lse->shape(1) != h || lse->shape(2) != s ||
+                                      lse->device_id() != q.device_id())))
+        throw nb::value_error("Invalid Ring dimensions, device or attention scale");
+    for (auto t : {q, k, v}) {
+        if (t.device_id() != q.device_id() || map_dtype_to_code(t.dtype()) != 2 || t.shape(0) != b ||
+            t.shape(1) != h || t.shape(3) != 128 ||
+            t.stride(3) != 1 || reinterpret_cast<uintptr_t>(t.data()) % 16)
+            throw nb::value_error("Ring requires aligned CUDA BF16 [B,H,S,128] inputs");
+        for (int i = 0; i < 3; ++i)
+            if (t.shape(i) > 1 && t.stride(i) % 8) throw nb::value_error("Unaligned Ring rows");
+    }
+    if (out.device_id() != q.device_id() || map_dtype_to_code(out.dtype()) != 2 ||
+        out.shape(0) != b || out.shape(1) != s || out.shape(2) != h || out.shape(3) != 128)
+        throw nb::value_error("Invalid Ring output");
+    if (scratch) {
+        const RingCkLayout layout(b, h, s, n);
+        auto* base = scratch->data();
+        if (scratch->size() < layout.bytes || scratch->device_id() != q.device_id() ||
+            reinterpret_cast<uintptr_t>(base) % 16 || reinterpret_cast<uintptr_t>(out.data()) % 16)
+            throw nb::value_error("Invalid CK Ring workspace or output alignment");
+        auto* qi = reinterpret_cast<int8_t*>(base);
+        auto* ki = qi + layout.k;
+        auto* vi = qi + layout.v;
+        auto* qs = reinterpret_cast<float*>(base + layout.qs);
+        auto* ks = reinterpret_cast<float*>(base + layout.ks);
+        auto* vs = reinterpret_cast<float*>(base + layout.vs);
+        auto* anchors = reinterpret_cast<int*>(base + layout.anchors);
+        const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+        launch_quant_qk_per_thread_int8(q.data(), qi, qs, k.data(), ki, ks,
+            b, h, s, h, n, 128, 128, 32, layout.tile, layout.tile,
+            q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+            2, anchors, cuda_stream);
+        launch_quant_v_int8_kernel(v.data(), vi, vs, b, h, n, 128, layout.padded,
+            v.stride(0), v.stride(1), v.stride(2), 2, cuda_stream);
+        launch_ring_ck(qi, ki, vi, qs, ks, vs, anchors, q.data(), k.data(), out.data(),
+            lse->data(), b, h, s, n, layout.padded, layout.tile, q.stride(0), q.stride(1),
+            q.stride(2), k.stride(0), k.stride(1), k.stride(2), scale, cuda_stream);
+        return;
+    }
+    launch_ring_partial(q.data(), k.data(), v.data(), out.data(), lse ? lse->data() : nullptr, b, h, s, n, scale,
+        q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2), reinterpret_cast<cudaStream_t>(stream));
+}
+
+static void check_ring_output(RingRows part, RingRows out) {
+    const int64_t b = out.shape(0), s = out.shape(1), width = out.shape(2) * 128;
+    const auto ob = out.stride(0), os = out.stride(1);
+    const auto pb = part.stride(0), ps = part.stride(1);
+    if ((b > 1 && ob < width) || (s > 1 && os < width))
+        throw nb::value_error("Ring output rows overlap or have negative strides");
+
+    // Compare row addresses in BF16 elements. An exact in-place update reads
+    // and writes each element in the same lane, unlike a shifted view.
+    const auto dst = reinterpret_cast<uintptr_t>(out.data()) / 2;
+    const auto src = reinterpret_cast<uintptr_t>(part.data()) / 2;
+    const bool inplace = dst == src && ob == pb && os == ps;
+    const bool separate = pb >= 0 && ps >= 0 &&
+        (dst + (b - 1) * ob + (s - 1) * os + width <= src ||
+         src + (b - 1) * pb + (s - 1) * ps + width <= dst);
+    const bool ordered = b == 1 || s == 1 || ob >= (s - 1) * os + width || os >= (b - 1) * ob + width;
+    if (ordered && (separate || inplace)) return;
+
+    // Interleaved views can share a storage span without sharing any rows.
+    std::vector<uintptr_t> starts;
+    starts.reserve(b * s);
+    for (int64_t i = 0; i < b; ++i)
+        for (int64_t j = 0; j < s; ++j)
+            starts.push_back(dst + i * ob + j * os);
+    std::sort(starts.begin(), starts.end());
+    for (size_t i = 1; i < starts.size(); ++i)
+        if (starts[i] < starts[i - 1] + width)
+            throw nb::value_error("Ring output rows overlap");
+    if (separate || inplace) return;
+    for (int64_t i = 0; i < b; ++i) {
+        for (int64_t j = 0; j < s; ++j) {
+            const auto row = src + i * pb + j * ps;
+            auto it = std::upper_bound(starts.begin(), starts.end(), row - width);
+            if (it != starts.end() && *it < row + width)
+                throw nb::value_error("Ring output and partial rows overlap");
+        }
+    }
+}
+
+static void ring_update(nb::ndarray<float, nb::ndim<4>, nb::c_contig, nb::device::cuda> acc,
+                        RingLse acc_lse, RingRows part, RingLse lse, int step, RingRows out,
+                        bool write, uintptr_t stream) {
+    const auto b = acc.shape(0), s = acc.shape(1), h = acc.shape(2);
+    if (!b || !s || !h || acc.shape(3) != 128 || s > INT_MAX / 128 / b / h || step < 0)
+        throw nb::value_error("Invalid Ring accumulator or step");
+    for (auto t : {acc_lse, lse})
+        if (t.device_id() != acc.device_id() || t.shape(0) != b || t.shape(1) != h || t.shape(2) != s)
+            throw nb::value_error("Ring LSE must be contiguous FP32 [B,H,S]");
+    // Contiguous slices can still alias another warp's inputs or stores.
+    const auto overlaps = [](const auto& x, const auto& y) {
+        const auto a = reinterpret_cast<uintptr_t>(x.data());
+        const auto b = reinterpret_cast<uintptr_t>(y.data());
+        return a < b + y.nbytes() && b < a + x.nbytes();
+    };
+    if (overlaps(acc_lse, lse) || overlaps(acc, acc_lse) || overlaps(acc, lse))
+        throw nb::value_error("Ring FP32 accumulators and incoming LSE must not overlap");
+    for (auto t : {part, out})
+        if (t.device_id() != acc.device_id() || map_dtype_to_code(t.dtype()) != 2 ||
+            t.shape(0) != b || t.shape(1) != s || t.shape(2) != h || t.shape(3) != 128 ||
+            t.stride(3) != 1 || (h > 1 && t.stride(2) != 128))
+            throw nb::value_error("Ring requires BF16 [B,S,H,128] rows with packed heads");
+    if (write) check_ring_output(part, out);
+    launch_ring_update(acc.data(), acc_lse.data(), part.data(), lse.data(), write ? out.data() : nullptr,
+        b, s, h, step == 0, part.stride(0), part.stride(1), out.stride(0), out.stride(1),
+        reinterpret_cast<cudaStream_t>(stream));
+}
+
 void flash_attention_decode(
     nb::ndarray<nb::ndim<3>, nb::device::cuda> q,
     nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
@@ -6029,6 +6185,13 @@ NB_MODULE(_C, m) {
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"), nb::arg("workspace"), nb::arg("order"),
           nb::arg("block_len"), nb::arg("scale"), nb::arg("stream_ptr"));
 
+    m.def("ring_ck_bytes", [](size_t b, size_t h, size_t s, size_t n) {
+        return RingCkLayout(b, h, s, n).bytes;
+    });
+    m.def("ring_partial", &ring_partial, nb::arg("q"), nb::arg("k"), nb::arg("v"),
+          nb::arg("out"), nb::arg("lse").none(), nb::arg("scale"), nb::arg("stream"),
+          nb::arg("ck_workspace") = nb::none());
+    m.def("ring_update", &ring_update);
     m.def("flash_attention_decode", &flash_attention_decode,
           "Flash Attention decode over a fixed-capacity variable-length KV cache",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
