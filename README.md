@@ -31,47 +31,112 @@ the test suite.
 
 ## Backend Capabilities Matrix
 
-| Function                    | eager | cuda | triton | hip |
-|-----------------------------|-------|------|--------|-----|
-| `quantize_per_tensor_fp8`   | ✓     | ✓    | ✓      | ✓   |
-| `dequantize_per_tensor_fp8` | ✓     | ✓    | ✓      | ✓   |
-| `stochastic_rounding_fp8`   | ✓     | ✓    |        | ✓   |
-| `quantize_nvfp4`            | ✓     | ✓    | ✓      |     |
-| `dequantize_nvfp4`          | ✓     | ✓    | ✓      |     |
-| `scaled_mm_nvfp4`           | ✓     | ✓    |        |     |
-| `quantize_mxfp8`            | ✓     | ✓    | ✓      |     |
-| `dequantize_mxfp8`          | ✓     |      |        |     |
-| `scaled_mm_mxfp8`           | ✓     |      |        |     |
-| `adaln`                     | ✓     | ✓    | ✓      | ✓   |
-| `rms_adaln`                 | ✓     | ✓    | ✓      | ✓   |
-| `na3d`                      | ✓     | ✓    | ✓      | ✓   |
-| `na2d`                      | ✓     | ✓    | ✓      | ✓   |
-| `sol_attn`                  | ✓     | ✓    |        | ✓   |
-| `int8_attention`            |       | ✓    |        | ✓   |
-| `apply_rope`                | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope1`               | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope_split_half`     | ✓     | ✓    | ✓      | ✓   |
-| `apply_rope_split_half1`    | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope`                  | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope1`                 | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope_split_half`       | ✓     | ✓    | ✓      | ✓   |
-| `rms_rope_split_half1`      | ✓     | ✓    | ✓      | ✓   |
-| `quantize_int8_rowwise`     | ✓     | ✓    | ✓      | ✓   |
-| `quantize_int8_tensorwise`  | ✓     | ✓    |        | ✓   |
-| `quantize_and_rotate_rowwise` | ✓   | ✓    | ✓      | ✓   |
-| `quantize_int8_convrot_weight` | ✓  | ✓    |        | ✓   |
-| `dequantize_int8_simple_dtype` | ✓  | ✓    |        | ✓   |
-| `dequantize_int8_convrot_weight_dtype` | ✓ | ✓ |    | ✓   |
-| `int8_linear`               | ✓     | ✓    | ✓      | ✓   |
-| `gemv_awq_w4a16`            | ✓     | ✓    |        | ✓   |
-| `quantize_svdquant_w4a4`    | ✓     | ✓    |        | ✓   |
-| `scaled_mm_svdquant_w4a4`   | ✓     | ✓    |        | ✓   |
-| `convrot_w4a4_linear`       | ✓     | ✓    |        | ✓   |
-| `quantize_convrot_w4a4_weight` | ✓  | ✓    |        | ✓   |
-| `dequantize_convrot_w4a4_weight` | ✓ | ✓   |        | ✓   |
+| Function                    | eager | cuda | triton | hip | ascend |
+|-----------------------------|-------|------|--------|-----|-----|
+| `quantize_per_tensor_fp8`   | Y     | Y    | Y      | Y   |     |
+| `dequantize_per_tensor_fp8` | Y     | Y    | Y      | Y   |     |
+| `stochastic_rounding_fp8`   | Y     | Y    |        | Y   |     |
+| `quantize_nvfp4`            | Y     | Y    | Y      |     |     |
+| `dequantize_nvfp4`          | Y     | Y    | Y      | Y   |     |
+| `scaled_mm_nvfp4`           | Y     | Y    |        |     |     |
+| `quantize_mxfp8`            | Y     | Y    | Y      |     |     |
+| `dequantize_mxfp8`          | Y     |      |        | Y   |     |
+| `scaled_mm_mxfp8`           | Y     |      |        |     |     |
+| `adaln`                     | Y     | Y    | Y      | Y   |     |
+| `rms_adaln`                 | Y     | Y    | Y      | Y   |     |
+| `na3d`                      | Y     | Y    | Y      | Y   |     |
+| `na2d`                      | Y     | Y    | Y      | Y   |     |
+| `sol_attn`                  | Y     | Y    |        | Y   |     |
+| `int8_attention`            |       | Y    |        | Y   |     |
+| `apply_rope`                | Y     | Y    | Y      | Y   | Y*  |
+| `apply_rope1`               | Y     | Y    | Y      | Y   | Y*  |
+| `apply_rope_split_half`     | Y     | Y    | Y      | Y   | Y*  |
+| `apply_rope_split_half1`    | Y     | Y    | Y      | Y   | Y*  |
+| `rms_rope`                  | Y     | Y    | Y      | Y   | Y*  |
+| `rms_rope1`                 | Y     | Y    | Y      | Y   | Y*  |
+| `rms_rope_split_half`       | Y     | Y    | Y      | Y   | Y*  |
+| `rms_rope_split_half1`      | Y     | Y    | Y      | Y   | Y*  |
+| `quantize_int8_rowwise`     | Y     | Y    | Y      | Y   | Y   |
+| `quantize_int8_tensorwise`  | Y     | Y    |        | Y   | Y   |
+| `quantize_and_rotate_rowwise` | Y   | Y    | Y      | Y   | Y*  |
+| `quantize_int8_convrot_weight` | Y  | Y    |        | Y   |     |
+| `dequantize_int8_simple`    | Y     | Y    |        | Y   | Y   |
+| `dequantize_int8_simple_dtype` | Y  | Y    |        | Y   | Y   |
+| `dequantize_int8_convrot_weight_dtype` | Y | Y |    | Y   |     |
+| `int8_linear`               | Y     | Y    | Y      | Y   | Y*  |
+| `gemv_awq_w4a16`            | Y     | Y    |        | Y   |     |
+| `quantize_svdquant_w4a4`    | Y     | Y    |        | Y   |     |
+| `scaled_mm_svdquant_w4a4`   | Y     | Y    |        | Y   |     |
+| `convrot_w4a4_linear`       | Y     | Y    |        | Y   | Y*  |
+| `quantize_convrot_w4a4_weight` | Y  | Y    |        | Y   |     |
+| `dequantize_convrot_w4a4_weight` | Y | Y   |        | Y   |     |
+| `delaunay3d`                |       | Y    |        | Y   |     |
+| `mesh_bvh`                  |       | Y    |        | Y   |     |
+| `closest_point_on_mesh`     |       | Y    |        | Y   |     |
+| `closest_hit_on_mesh`       |       | Y    |        | Y   |     |
+| `connected_components`      |       | Y    |        | Y   |     |
+| `edge_collapse_checks`      |       | Y    |        | Y   |     |
+| `min_cut`                   |       | Y    |        | Y   |     |
 
 Each of the eight rope entries also has an in-place form (`apply_rope_`,
 `rms_rope_split_half1_`, ...) with the same backend coverage as the row above.
+
+\* Ascend RoPE support requires a `torch_npu.npu_rotary_mul` schema with
+`rotary_mode`; RMS-RoPE additionally requires `torch_npu.npu_rms_norm`.
+Ascend support for `quantize_and_rotate_rowwise` requires
+`torch_npu.npu_rotate_quant`; `int8_linear` requires
+`torch_npu.npu_dynamic_quant` and `torch_npu.npu_quant_matmul`, while
+`convrot_w4a4_linear` requires only `torch_npu.npu_quant_matmul`.
+These capabilities are registered only when the
+corresponding operator is available.
+
+## Huawei Ascend backend
+
+Ascend `convrot_w4a4_linear` requires `npu_quant_matmul`, not RotateQuant.
+It preserves the caller's FP32/FP16/BF16 precision during rotation and signed
+INT4 quantization. Activation codes stay in INT8 storage without an intermediate
+pack/unpack; packed weights are unpacked to INT8 for NPU INT32 accumulation.
+The result is then cast and scaled in eager's order. This is not a zero-copy
+packed A4W4 kernel: unpacking has a memory/runtime cost. It avoids silently
+rounding FP32 inputs to BF16 or narrowing FP32/BF16 results through FP16.
+It retains eager's intermediate arithmetic, including FP16 range limitations;
+it does not promise higher precision than the reference. Unsupported calls
+continue to use the existing eager fallback.
+
+The optional `ascend` backend uses torch-npu operators on Huawei Ascend NPU
+hardware. It is registered only when torch-npu and an Ascend device are
+available, so dinkster-kitchen keeps importing normally on CPU, CUDA, HIP, and XPU
+installations. The PyTorch device type remains `npu`, as defined by torch-npu.
+
+The backend supports:
+
+- `quantize_int8_rowwise` through `torch_npu.npu_dynamic_quant`
+- `quantize_int8_tensorwise` through Ascend reduction operators and
+  `torch_npu.npu_quantize`
+- `dequantize_int8_simple` and `dequantize_int8_simple_dtype` on device
+- `quantize_and_rotate_rowwise` through `torch_npu.npu_rotate_quant`, when
+  available
+- `int8_linear` through `torch_npu.npu_dynamic_quant` and
+  `torch_npu.npu_quant_matmul`, when available; ConvRot
+  uses `torch_npu.npu_rotate_quant` when supported and otherwise keeps the
+  separate rotation and dynamic-quantization path
+- interleaved and split-half RoPE through `torch_npu.npu_rotary_mul`
+- RMS-RoPE through `torch_npu.npu_rms_norm` followed by
+  `torch_npu.npu_rotary_mul`
+
+Unsupported dtypes and stochastic rounding continue through another capable
+backend instead of copying tensors to the CPU.
+
+The RoPE implementations support four-dimensional BNSD and BSND tensors,
+including packed-QKV views whose final dimension is contiguous. Unsupported
+broadcast patterns and layouts continue through another capable backend.
+
+RoPE capability detection is independent of quantization: it requires a
+`npu_rotary_mul` schema with `rotary_mode`; RMS-RoPE additionally requires
+`npu_rms_norm`. The quantization capability checks for `npu_quantize` with
+`div_mode`. Missing optional operators do not disable unrelated capabilities.
+INT8 linear accepts the current input RMSNorm and residual arguments through
+the shared device-side helpers; those operations are not fused into its GEMM.
 
 ## HIP backend (AMD RDNA2 / RDNA3 / RDNA3.5 / RDNA4)
 
@@ -114,9 +179,9 @@ tensor's own device.
 
 A request outside a kernel's domain (swizzled operands, scaling other than
 tensor-wise, a K that is not a multiple of 16) falls back to torch or eager.
-NVFP4 and MXFP8 stay on eager everywhere: RDNA has neither fp4 WMMA nor
-microscaling hardware. Set `DINKSTER_KITCHEN_DISABLE_HIP=1` to remove the backend
-from dispatch.
+RDNA has neither fp4 WMMA nor microscaling hardware, so NVFP4 and MXFP8 layouts
+dequantize in HIP kernels and run a regular matmul; their quantizers stay on
+eager. Set `DINKSTER_KITCHEN_DISABLE_HIP=1` to remove the backend from dispatch.
 
 ### Building
 
