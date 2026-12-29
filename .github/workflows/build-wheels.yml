@@ -408,7 +408,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.14"]
 
     steps:
       - name: Checkout code
@@ -455,7 +455,7 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.14"]
 
     steps:
       - name: Checkout code
@@ -471,7 +471,7 @@ jobs:
       - name: Download Windows wheel
         uses: actions/download-artifact@v4
         with:
-          name: wheels-windows-cuda-${{ matrix.python-version }}
+          name: wheels-windows-cuda-3.12
           path: dist/
 
       - name: Install wheel and test dependencies
@@ -795,10 +795,10 @@ jobs:
         with:
           submodules: true
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Download Windows ARM abi3 wheel
         uses: actions/download-artifact@v4
