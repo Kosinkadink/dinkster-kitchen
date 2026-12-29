@@ -810,8 +810,8 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          # Native win_arm64 CPU wheels from the PyTorch CPU index
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # Python 3.14 win_arm64 CPU wheels are available on the nightly index.
+          pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
           # Install the CUDA win_arm64 abi3 wheel (CUDA tests skip without a GPU)
           pip install dist/*.whl
           pip install pytest ruff
