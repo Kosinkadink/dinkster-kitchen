@@ -17,6 +17,44 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cmath>
+#include <algorithm>
+#include <climits>
+
+extern "C" bool launch_cutlass_int8_sm90(
+    const void*, const void*, const float*, const float*, const void*, void*,
+    int, int, int, cudaStream_t);
+extern "C" bool launch_cutlass_int8_sm100(
+    const void*, const void*, const float*, const float*, const void*, void*,
+    int, int, int, cudaStream_t);
+
+// The scalar fast path is separate from the legacy vector-scale API, so its
+// existing callers, residual epilogue and SM120 instantiations stay unchanged.
+extern "C" bool launch_cutlass_int8_dequant_scalar(
+    const void* a, const void* b, const float* xs, const float* ws, const void* bias,
+    void* out, int64_t m, int64_t n, int64_t k, cudaStream_t stream) {
+    if (m < 1024 || n <= 0 || k <= 0 || k > 131071 || m > INT_MAX / 32 || n > INT_MAX / 32 || k > INT_MAX / 32)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(xs) | reinterpret_cast<uintptr_t>(ws)) & 3)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(bias) | reinterpret_cast<uintptr_t>(out)) & 15)
+        return false;
+    int device, major, minor;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
+        return false;
+#ifdef COMFY_HAVE_INT8_SM90
+    if (major == 9 && minor == 0)
+        return launch_cutlass_int8_sm90(a, b, xs, ws, bias, out, int(m), int(n), int(k), stream);
+#endif
+#ifdef COMFY_HAVE_INT8_SM100
+    if (major == 10 && minor == 0)
+        return launch_cutlass_int8_sm100(a, b, xs, ws, bias, out, int(m), int(n), int(k), stream);
+#endif
+    return false;
+}
 
 #ifdef COMFY_HAVE_CUTLASS
 
@@ -29,7 +67,36 @@
 
 namespace {
 using namespace cute;
-using comfy_cutlass::ThreadblockSwizzleLeanStreamK;
+using comfy_cutlass::device_sm_count;
+using comfy_cutlass::device_l2_bytes;
+int64_t band_reroute_bytes(int64_t l2) {
+    return std::max<int64_t>(l2 * 3 / 4, int64_t(48) << 20);
+}
+// Leave room for activations when a streaming INT8 weight band would fill L2.
+// Keep bands across grid aspect ratios when activations outgrow the cache.
+struct ThreadblockSwizzleBandedStreamK : comfy_cutlass::ThreadblockSwizzleLeanStreamKT<32> {
+    using Base = comfy_cutlass::ThreadblockSwizzleLeanStreamKT<32>;
+    ThreadblockSwizzleBandedStreamK() = default;
+    bool prefer_bands = false;
+
+    template<typename... Args>
+    ThreadblockSwizzleBandedStreamK(cutlass::gemm::GemmUniversalMode mode,
+        cutlass::gemm::GemmCoord problem, cutlass::gemm::GemmCoord tile, Args... args)
+        : Base(mode, problem, tile, args...) {
+        const int64_t l2 = device_l2_bytes();
+        prefer_bands = l2 >= comfy_cutlass::kBandRetainL2Bytes &&
+                       int64_t(problem.m()) * problem.k() > band_reroute_bytes(l2);
+        if (l2 >= comfy_cutlass::kBandRetainL2Bytes && int64_t(problem.m()) * problem.k() > l2) {
+            const int cache_band = std::max(1, int(l2 / (2 * int64_t(tile.n()) * problem.k())));
+            band_tiles = std::min(band_tiles, cache_band);
+        }
+    }
+
+    CUTLASS_DEVICE
+    cutlass::gemm::GemmCoord get_tile_offset(int tile_index) const {
+        return Base::get_tile_offset(tile_index, prefer_bands);
+    }
+};
 
 template <typename ThreadMap, bool Scalar>
 struct WeightScaleBroadcast;
@@ -203,18 +270,6 @@ int select_fused_int8_config(int m, int n, int k) {
 // The tree ignores wave quantization: at decoder-tile M (~2k rows) its 128x256
 // pick can leave a 2.1-wave grid where 128x128 wins despite ~8% lower per-tile
 // throughput. Between those two, take the smaller wave-rounding x tile-cost.
-int device_sm_count() {
-    static int counts[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return 1;
-    if (counts[dev] == 0) {
-        cudaDeviceGetAttribute(&counts[dev], cudaDevAttrMultiProcessorCount, dev);
-        if (counts[dev] <= 0) counts[dev] = 1;
-    }
-    return counts[dev];
-}
-
 int wave_guard(int m, int n, int selected) {
     if (selected != 0 && selected != 1) return selected;
     const int sms = device_sm_count();
@@ -225,9 +280,20 @@ int wave_guard(int m, int n, int selected) {
     return cost(256, 1.0) <= cost(128, 1.08) ? 0 : 1;
 }
 
+int choose_fused_int8_config(int m, int n, int k) {
+    const int selected = wave_guard(m, n, select_fused_int8_config(m, n, k));
+    if (selected != 0 && selected != 1) return selected;
+    // Use cache bands once activations outgrow L2, including N-wide grids.
+    // Small caches retain their existing grid-aspect policy.
+    // Measured crossovers: 66-88 MB at 96 MB L2, 42-63 MB at 36 MB.
+    const int64_t l2 = device_l2_bytes();
+    const bool bands = l2 >= comfy_cutlass::kBandRetainL2Bytes || (m + 127) / 128 >= (n + 255) / 256;
+    return (bands && int64_t(m) * k > band_reroute_bytes(l2)) ? 13 : selected;
+}
+
 template <typename Launch>
 bool launch_fused_int8_heuristic(int m, int n, int k, Launch launch) {
-    const int selected = wave_guard(m, n, select_fused_int8_config(m, n, k));
+    const int selected = choose_fused_int8_config(m, n, k);
     if (launch(selected)) return true;
 
     static constexpr int aligned_fallbacks[] = {2, 12, 0, 13, 1, 6, 8, 7, 3, 4, 5};
@@ -261,8 +327,8 @@ using FusedInt8Configs = ConfigList<
     TileConfig< 64, 128,  64, 32, 64,  64, 4, 8>,                                    // 9  (K % 8 alignment)
     TileConfig< 32, 128,  64, 32, 64,  64, 4, 8>,                                    // 10
     TileConfig< 16, 128,  64, 16, 64,  64, 4, 8>,                                    // 11
-    TileConfig<128, 128,  64, 64, 64,  64, 4, 16, ThreadblockSwizzleLeanStreamK>,    // 12 (stream-K)
-    TileConfig<128, 256,  64, 64, 64,  64, 3, 16, ThreadblockSwizzleLeanStreamK>>;   // 13
+    TileConfig<128, 128,  64, 64, 64,  64, 4, 16, ThreadblockSwizzleBandedStreamK>,  // 12 (stream-K)
+    TileConfig<128, 256,  64, 64, 64,  64, 3, 16, ThreadblockSwizzleBandedStreamK>>; // 13
 constexpr int kFusedConfigCount = FusedInt8Configs::size;
 
 template <typename OutT, typename C>
@@ -337,6 +403,10 @@ bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, 
 }  // namespace
 
 extern "C" {
+int cutlass_int8_selected_config(int64_t M, int64_t N, int64_t K) {
+    return choose_fused_int8_config(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+}
+
 bool launch_cutlass_int8_dequant_residual(
     const void* A, const void* B, const void* xs, const void* ws, const void* bias,
     const void* rscale, const void* resid, void* D, int64_t M, int64_t N, int64_t K,
@@ -379,6 +449,9 @@ bool launch_cutlass_int8_dequant(
     }
 }
 
+bool launch_cutlass_turing_int8_dequant_strided(const void*, const void*, const void*, const void*,
+    const void*, void*, int64_t, int64_t, int64_t, int64_t, int, bool, cudaStream_t);
+
 bool launch_cutlass_int8_dequant_strided(
     const void* A, const void* B, const void* xs, const void* ws, const void* bias,
     void* D, int64_t M, int64_t N, int64_t K, int64_t output_stride, int out_dtype_code,
@@ -386,6 +459,9 @@ bool launch_cutlass_int8_dequant_strided(
 {
     if (M == 0 || N == 0 || K == 0) return true;
     if (output_stride < N) return false;
+    if (comfy_cutlass::device_is_turing())
+        return launch_cutlass_turing_int8_dequant_strided(
+            A, B, xs, ws, bias, D, M, N, K, output_stride, out_dtype_code, false, stream);
     const int8_t* a = static_cast<const int8_t*>(A);
     const int8_t* b = static_cast<const int8_t*>(B);
     const float* x = static_cast<const float*>(xs);
@@ -442,5 +518,7 @@ extern "C" bool launch_cutlass_int8_dequant_residual(
     cudaStream_t) {
     return false;
 }
+
+extern "C" int cutlass_int8_selected_config(int64_t, int64_t, int64_t) { return -1; }
 
 #endif
