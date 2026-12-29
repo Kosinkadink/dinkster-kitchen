@@ -5377,11 +5377,74 @@ bool deltanet_conv_deferred(
         qkv_buf.data(), ctl.data(), B, C, S, KS, ldp, dtype_code, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+cudaError_t launch_ulysses(const void*, void* const*, int, int, int, int, int, int,
+                           int64_t, int64_t, bool, cudaStream_t);
+
+static void check_ulysses(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("Ulysses peer scatter: ") + cudaGetErrorString(status));
+}
+
+static void enable_ulysses_peer(int peer) {
+    check_ulysses(cudaGetLastError());
+    auto status = cudaDeviceEnablePeerAccess(peer, 0);
+    if (status == cudaErrorPeerAccessAlreadyEnabled) {
+        cudaGetLastError();
+    } else {
+        check_ulysses(status);
+    }
+}
+
+using PeerInput = nb::ndarray<nb::device::cuda, nb::ndim<4>>;
+using PeerOutput = nb::ndarray<nb::device::cuda, nb::ndim<4>, nb::c_contig>;
+
+static void ulysses_scatter(PeerInput src, const std::vector<PeerOutput>& outputs,
+                            int rank, bool reverse, uintptr_t stream) {
+    int device;
+    check_ulysses(cudaGetDevice(&device));
+    if (outputs.size() < 2 || outputs.size() > 8 || rank < 0 || size_t(rank) >= outputs.size() ||
+        src.device_id() != device || outputs[rank].device_id() != device || map_dtype_to_code(src.dtype()) != 2)
+        throw std::invalid_argument("Invalid Ulysses rank, device or BF16 input");
+
+    const int world = int(outputs.size());
+    const int64_t b = src.shape(0), seq = src.shape(1), heads = src.shape(2), d = src.shape(3);
+    if (b <= 0 || seq <= 0 || heads <= 0 || d <= 0 || b > INT_MAX || seq > INT_MAX ||
+        heads > INT_MAX || d > INT_MAX || (reverse ? seq : heads) % world)
+        throw std::invalid_argument("Invalid Ulysses partition");
+    const int64_t s = reverse ? seq / world : seq, h = reverse ? heads : heads / world;
+    if (s * world > INT_MAX || h * world > INT_MAX || h * d > INT_MAX ||
+        b * seq > int64_t(INT_MAX) * 256 / heads / d || src.stride(3) != 1 ||
+        (heads > 1 && src.stride(2) != d) ||
+        (reverse && (src.stride(1) != heads * d || (b > 1 && src.stride(0) != seq * heads * d))))
+        throw std::invalid_argument("Unsupported Ulysses strides or grid size");
+
+    void* peers[8];
+    for (int i = 0; i < world; ++i) {
+        const auto& out = outputs[i];
+        if (map_dtype_to_code(out.dtype()) != 2 || out.shape(0) != size_t(b) ||
+            out.shape(1) != size_t(reverse ? s : s * world) ||
+            out.shape(2) != size_t(reverse ? h * world : h) || out.shape(3) != size_t(d))
+            throw std::invalid_argument("Invalid Ulysses BF16 destination");
+        for (int j = 0; j < i; ++j)
+            if (outputs[j].device_id() == out.device_id())
+                throw std::invalid_argument("Duplicate Ulysses destination device");
+        cudaPointerAttributes attr{};
+        check_ulysses(cudaPointerGetAttributes(&attr, out.data()));
+        if (attr.type != cudaMemoryTypeDevice || attr.device != out.device_id() || !attr.devicePointer)
+            throw std::runtime_error("Ulysses destination is not mapped on the writing GPU");
+        peers[i] = attr.devicePointer;
+    }
+    check_ulysses(launch_ulysses(src.data(), peers, rank, world, b, s, h, d, src.stride(0),
+                                 src.stride(1), reverse, reinterpret_cast<cudaStream_t>(stream)));
+}
+
 void register_int8_decode(nb::module_& m);
 
 NB_MODULE(_C, m) {
     m.doc() = "dinkster_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
+    m.def("_enable_ulysses_peer", &enable_ulysses_peer);
+    m.def("_ulysses_scatter", &ulysses_scatter);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",

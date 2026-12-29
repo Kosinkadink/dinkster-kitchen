@@ -121,6 +121,7 @@ endif()
 
 # Source files
 set(CUDA_SOURCES
+    ops/ulysses.cu
     ops/per_tensor_quantize.cu
     ops/quantize_nvfp4.cu
     ops/quantize_mxfp8.cu
