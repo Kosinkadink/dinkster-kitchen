@@ -14,9 +14,6 @@ import setuptools
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
 
-if sys.version_info < (3, 12):  # noqa: UP036 - direct setup.py builds bypass Requires-Python
-    raise SystemExit("dinkster-kitchen requires Python >=3.12")
-
 # Parse command-line early to check for --no-cuda flag
 # This needs to happen before get_extensions() is called
 # Usage: python setup.py install --no-cuda

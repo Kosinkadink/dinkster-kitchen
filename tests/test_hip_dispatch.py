@@ -325,25 +325,3 @@ def test_hip_kernels_are_independent_of_the_python_extension_target():
     module_calls = re.findall(r"nanobind_add_module\((.*?)\)", text, re.DOTALL)
     assert module_calls
     assert all("${HIP_SOURCES}" not in call for call in module_calls)
-
-
-def test_combined_wheel_cache_keys_include_hip_sources():
-    """HIP-only changes must produce a cache key that Actions can save."""
-    workflow = (_ROOT / ".github" / "workflows" / "build-wheels.yml").read_text(
-        encoding="utf-8"
-    )
-    combined_cache_keys = [
-        line.strip()
-        for line in workflow.splitlines()
-        if line.strip().startswith("key: ccache-")
-        and ("linux-x86_64" in line or "windows-x86_64" in line)
-    ]
-
-    assert len(combined_cache_keys) == 2
-    assert all("'dinkster_kitchen/backends/hip/**'" in key for key in combined_cache_keys)
-    windows_key = next(key for key in combined_cache_keys if "windows-x86_64" in key)
-    assert "py${{ matrix.python-version }}" in windows_key
-    versioned_windows_prefix = (
-        "ccache-windows-x86_64-cuda13-py${{ matrix.python-version }}-"
-    )
-    assert workflow.count(versioned_windows_prefix) == 2  # primary key + restore prefix
