@@ -8,6 +8,8 @@ and giving both reports to summary.py. Nothing wraps or counts the wrappers whil
                  graph capture and replay, with tensor subclasses, and what bad input raises
   --mode time    time from call to return with no wait inside, one call at a time on an idle
                  device and as blocks of three partial and three update calls
+  --mode settle  the one-call timing of whole and partial at the rank shape again, with the
+                 calling thread kept spinning for a set time between the wait and the call
 """
 import argparse
 import contextlib
@@ -22,7 +24,7 @@ import time
 from pathlib import Path
 
 options = argparse.ArgumentParser()
-options.add_argument("--mode", choices=("check", "time"), required=True)
+options.add_argument("--mode", choices=("check", "time", "settle"), required=True)
 options.add_argument("--name", required=True)
 options.add_argument("--out", type=Path, required=True)
 options.add_argument("--no-raw-stream", action="store_true",
@@ -380,11 +382,15 @@ def quantiles(samples):
             "mean": sum(ordered) / len(ordered)}
 
 
-def timed(label, body, count, group=1):
-    """Nanoseconds from call to return, each call starting on an idle device."""
+def timed(label, body, count, group=1, settle=0):
+    """Nanoseconds from call to return, each call starting on an idle device, `settle`
+    nanoseconds after the wait for the device returned."""
     samples = []
     for index in range(options.warm + count):
         torch.cuda.synchronize()
+        until = time.perf_counter_ns() + settle
+        while time.perf_counter_ns() < until:
+            pass
         start = time.perf_counter_ns()
         result = body()
         end = time.perf_counter_ns()
@@ -447,15 +453,34 @@ def timing():
     time_shape("rank", (1, 56, tokens, 3 * tokens, tokens))
 
 
+def settling():
+    if options.core is not None:
+        os.sched_setaffinity(0, {options.core})  # the calling thread only
+    report["setup"]["core"] = options.core
+    tokens = options.rank_tokens
+    queries, keys, values, _ = operands((1, 56, tokens, tokens, tokens), 77)
+    ck.attend_bf16(queries, keys, values)
+    gc.collect()
+    gc.disable()
+    for label, settle in (("0", 0), ("20", 20), ("100", 100), ("500", 500), ("0 again", 0)):
+        timed(f"rank: whole, spin {label} us", lambda: ck.attend_bf16(queries, keys, values),
+              options.calls, settle=settle * 1000)
+        timed(f"rank: partial, spin {label} us", lambda: ck.ring_partial_bf16(queries, keys, values),
+              options.calls, settle=settle * 1000)
+    gc.enable()
+
+
 started = time.time()
 if options.mode == "check":
     check()
-else:
+elif options.mode == "time":
     timing()
+else:
+    settling()
 report["seconds"] = time.time() - started
 options.out.mkdir(parents=True, exist_ok=True)
 (options.out / f"{options.name}.json").write_text(json.dumps(report, indent=1) + "\n")
 shown = {name: ({k: v for k, v in value.items() if k != "samples"} if isinstance(value, dict) else value)
          for name, value in report["cases"].items()}
 print(json.dumps({"name": options.name, "errors": report["errors"],
-                  "cases": shown if options.mode == "time" else len(shown)}, indent=1))
+                  "cases": len(shown) if options.mode == "check" else shown}, indent=1))

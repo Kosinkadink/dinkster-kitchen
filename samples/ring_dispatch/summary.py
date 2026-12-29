@@ -51,7 +51,8 @@ def own(value):
 
 checks = {name: load(f"check-{name}") for name in ("reference", "candidate", "candidate-no-raw-stream")}
 reference = checks["reference"]
-print("setup")
+if reference:
+    print("setup")
 for name, report in checks.items():
     if report:
         setup = report["setup"]
@@ -95,7 +96,8 @@ for name in ("candidate", "candidate-no-raw-stream"):
         if case == "what bad input raises" and ours:
             for key, value in ours.items():
                 print(f"             {key}: {value[:110]}")
-print(f"\ncases that differ between installs: {different}")
+if reference:
+    print(f"\ncases that differ between installs: {different}")
 
 within = 0
 if reference:
@@ -112,7 +114,7 @@ if reference:
                 same = all(base.get(key) == item for key, item in value.items())
                 within += not same
                 print(f"  {'same' if same else 'DIFFERENT':<10} {name}: {shape} {variant}")
-print(f"variants that differ from the default stream: {within}")
+    print(f"variants that differ from the default stream: {within}")
 
 times = {}
 pair = 1
@@ -142,3 +144,18 @@ if times:
     cases = {case for case, _ in outputs}
     print(f"outputs after timing: {len(outputs)} distinct values for {len(cases)} cases "
           f"({'equal in every process' if len(outputs) == len(cases) else 'NOT EQUAL'})")
+
+pair = 1
+spins = []
+while load(f"settle{pair}-reference") and load(f"settle{pair}-candidate"):
+    spins += [(f"settle{pair}", arm, load(f"settle{pair}-{arm}")) for arm in ("reference", "candidate")]
+    pair += 1
+if spins:
+    print("\none call at a time at the rank shape, with the calling thread spinning between the wait for the "
+          "device and the call;\nmedian / 90th percentile in microseconds / calls of 100 over 18 microseconds")
+    for name, arm, report in spins:
+        print(f"  {name} {arm}")
+        for case, value in report["cases"].items():
+            ordered = sorted(value["samples"])
+            print(f"    {case:<34} {ordered[len(ordered) // 2] / 1000:6.1f} {ordered[9 * len(ordered) // 10] / 1000:6.1f} "
+                  f"{sum(1 for sample in ordered if sample > 18000):4d}")

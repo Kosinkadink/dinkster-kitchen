@@ -1,0 +1,20 @@
+gpu-claim: holding gpu0 (GPU-87db989a-530b-1702-e17d-3edb75b378e6) after 0s wait
+began 2026-12-29T18:14:58Z
+NVIDIA GeForce RTX 5070 Ti, GPU-87db989a-530b-1702-e17d-3edb75b378e6, 60 MiB, 16303 MiB
+=== check-reference: exit 0 after 55 s
+=== check-candidate: exit 0 after 55 s
+=== check-candidate-no-raw-stream: exit 0 after 55 s
+=== time1-reference: exit 0 after 292 s
+=== time1-candidate: exit 0 after 291 s
+=== time2-candidate: exit 0 after 291 s
+=== time2-reference: exit 0 after 292 s
+=== time3-reference: exit 0 after 291 s
+=== time3-candidate: exit 0 after 292 s
+=== time4-candidate: exit 0 after 291 s
+=== time4-reference: exit 0 after 292 s
+=== time5-reference: exit 0 after 291 s
+=== time5-candidate: exit 0 after 292 s
+=== time6-candidate: exit 0 after 291 s
+=== time6-reference: exit 0 after 292 s
+ended 2026-12-29T19:16:01Z
+LAUNCH-DONE

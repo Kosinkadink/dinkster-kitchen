@@ -1,0 +1,47 @@
+
+one call at a time at the rank shape, with the calling thread spinning between the wait for the device and the call;
+median / 90th percentile in microseconds / calls of 100 over 18 microseconds
+  settle1 reference
+    rank: whole, spin 0 us               17.3   27.8   42
+    rank: partial, spin 0 us             17.3   18.6   22
+    rank: whole, spin 20 us              16.1   19.0   19
+    rank: partial, spin 20 us            21.9   35.8   96
+    rank: whole, spin 100 us             16.4   71.6   33
+    rank: partial, spin 100 us           29.3  102.1   99
+    rank: whole, spin 500 us             28.8   68.2   97
+    rank: partial, spin 500 us           24.0   33.0   87
+    rank: whole, spin 0 again us         21.1   62.6   61
+    rank: partial, spin 0 again us       28.7   91.8   81
+  settle1 candidate
+    rank: whole, spin 0 us                9.8   10.8    0
+    rank: partial, spin 0 us             11.9   12.8    0
+    rank: whole, spin 20 us               9.9   10.4    0
+    rank: partial, spin 20 us            11.7   12.4    0
+    rank: whole, spin 100 us              9.7   10.2    0
+    rank: partial, spin 100 us           11.6   12.8    2
+    rank: whole, spin 500 us              9.7   10.2    0
+    rank: partial, spin 500 us           11.6   12.0    0
+    rank: whole, spin 0 again us          9.4    9.7    0
+    rank: partial, spin 0 again us       11.3   11.8    0
+  settle2 reference
+    rank: whole, spin 0 us               15.0   16.4    4
+    rank: partial, spin 0 us             16.5   17.3    0
+    rank: whole, spin 20 us              14.4   15.2    0
+    rank: partial, spin 20 us            16.3   17.0    2
+    rank: whole, spin 100 us             14.4   15.1    1
+    rank: partial, spin 100 us           16.2   17.1    2
+    rank: whole, spin 500 us             14.4   15.0    1
+    rank: partial, spin 500 us           16.4   16.8    2
+    rank: whole, spin 0 again us         14.3   14.7    0
+    rank: partial, spin 0 again us       15.9   16.6    1
+  settle2 candidate
+    rank: whole, spin 0 us                9.9   10.8    0
+    rank: partial, spin 0 us             11.7   12.2    0
+    rank: whole, spin 20 us               9.9   10.5    0
+    rank: partial, spin 20 us            11.6   12.7    0
+    rank: whole, spin 100 us              9.6   10.1    0
+    rank: partial, spin 100 us           11.4   11.9    0
+    rank: whole, spin 500 us              9.7   10.4    0
+    rank: partial, spin 500 us           11.6   12.0    0
+    rank: whole, spin 0 again us          9.3    9.7    0
+    rank: partial, spin 0 again us       11.1   11.5    0

@@ -1,0 +1,567 @@
+{
+ "name": "check-candidate",
+ "mode": "check",
+ "cases": {
+  "against FP32 PyTorch": {
+   "mass_largest_error": 9.5367431640625e-07,
+   "rows_largest_error": 0.0024529695510864258,
+   "whole_largest_error": 0.002239704132080078,
+   "mass_within_2e-5": true,
+   "rows_within_tolerance": true,
+   "dest_is_rounded_rows": true,
+   "dest_gaps_untouched": true,
+   "whole_equals_one_partition": true
+  },
+  "kitchen default stream ring": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a"
+  },
+  "kitchen default stream whole": {
+   "whole": "5cdac425f9ac5793298a592bd8fe8f58d8d881c7b1253b779a8f01b82e541449"
+  },
+  "kitchen default stream ring again": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a"
+  },
+  "kitchen other stream": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a",
+   "whole": "5cdac425f9ac5793298a592bd8fe8f58d8d881c7b1253b779a8f01b82e541449",
+   "stream_selection": true
+  },
+  "kitchen other stream in another thread": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a",
+   "whole": "5cdac425f9ac5793298a592bd8fe8f58d8d881c7b1253b779a8f01b82e541449",
+   "stream_selection": true
+  },
+  "kitchen subclass inputs": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a",
+   "whole": "5cdac425f9ac5793298a592bd8fe8f58d8d881c7b1253b779a8f01b82e541449"
+  },
+  "kitchen one subclass input": {
+   "part0": "892975ecfe72b027799a4632d1145e2428fc5c3a95ebf33dbbf9599c01fa66fb",
+   "lse0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "acc0": "86d8ef5c45a36db5b40b7e5b1fa672ddf6c06c23346e79da8104aacf15aecc31",
+   "mass0": "7e3534e9d761b5326921abfff4906388a097405d61085a71652bbd805e7117cf",
+   "part1": "e7fbcdc4f84dfbd741e604d2c5779b70b03011798b5124b3da5fecd4d022e794",
+   "lse1": "a0daab8994f1a18db3664f7cbe362346ee3efd2c5a2fa2ab5c7594a9f604c2f9",
+   "acc1": "d806ee2b1b832ebaf0c271eed82b7957b679290c282247bec548c926158a41b7",
+   "mass1": "e5c2e3f26557bef77952fd730074f7c732592e138bce4f084b2ca7475c95a771",
+   "dest": "fb88f0eb513f59f4cfbd6ebd7f6566d702862ee53da8cf0f71fdecd1199bc01a",
+   "whole": "5cdac425f9ac5793298a592bd8fe8f58d8d881c7b1253b779a8f01b82e541449"
+  },
+  "kitchen CK ring": {
+   "part0": "6efd2eaadcbe45a21cc348766fca05260314bf35d6ff596c1f93576ded3722b1",
+   "lse0": "888e5e53d951020e1856640d28acf0c5e17bc1bf17b7331cd09f3d10151f875a",
+   "acc0": "be9dd9e972bf6fef9f741cecf5755ad353d04618593db1474096c6fd477d855e",
+   "mass0": "888e5e53d951020e1856640d28acf0c5e17bc1bf17b7331cd09f3d10151f875a",
+   "part1": "24709c3b2280bd76e51a618d9b8e04de61ad1dd489dbe70caf87ca07120884bc",
+   "lse1": "f112a512e994e601e4ea6d3a7c1086842b5cd3a072714877a99c5253e5f756c7",
+   "acc1": "0bb04a5b077d001de17873216ef3cadcc873627da8bb5252862bd20aa84e461c",
+   "mass1": "f4a1be2d154c9a07a6c8234585ef189a9cae8a724b7aefaa7889ffb990b17dbf",
+   "dest": "3e9ee9d99099a44f9db17ac46dd17ee8e47fa1fff49664e20c6501762962fdf2"
+  },
+  "h3 default stream ring": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa"
+  },
+  "h3 default stream whole": {
+   "whole": "d13a0631cdfe635d4e8ff5459101c05b0addb29b3dd90a2f041a1e3c8784adea"
+  },
+  "h3 default stream ring again": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa"
+  },
+  "h3 other stream": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa",
+   "whole": "d13a0631cdfe635d4e8ff5459101c05b0addb29b3dd90a2f041a1e3c8784adea",
+   "stream_selection": true
+  },
+  "h3 other stream in another thread": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa",
+   "whole": "d13a0631cdfe635d4e8ff5459101c05b0addb29b3dd90a2f041a1e3c8784adea",
+   "stream_selection": true
+  },
+  "h3 subclass inputs": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa",
+   "whole": "d13a0631cdfe635d4e8ff5459101c05b0addb29b3dd90a2f041a1e3c8784adea"
+  },
+  "h3 one subclass input": {
+   "part0": "a70703181a9174cf2a088ecffee1822aeadf8fb849a393c6db961b3b402c5a5e",
+   "lse0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "acc0": "2f08c5a72249eefd944b0ffc56085e9cbb7d04ebce056c07bc4366ba7edcf57f",
+   "mass0": "572f0136e90ef1d15dbbd395cb49c0e307194bd6c7e3c0e51ecf7d1f13b63c04",
+   "part1": "684a34b4546c0fdc0b6b73d193b3f9c50936880adf74a58ae18633f10edb025c",
+   "lse1": "90316dbef5ab6770c446eab312110f7ec37517a4b4c53105817d8e855270fd82",
+   "acc1": "e97f2fe99d5240179500f361047262a9ad479a907d59aaa0767bc4bb52a640f1",
+   "mass1": "8fac967c9cc34b50b82ed73e35bbe05ee2770a1a682e92a7a4a057bdf91f564f",
+   "dest": "760facf02e9bda03b9be3d8a20f78e90bd17b17e80e88d310eaaffb10d2287aa",
+   "whole": "d13a0631cdfe635d4e8ff5459101c05b0addb29b3dd90a2f041a1e3c8784adea"
+  },
+  "h3 CK ring": {
+   "part0": "c540a876d55d8de76763a26fb8e339472206a7bc5c3ee2cef976496a3cb2864e",
+   "lse0": "46eca0f5524df15d8dd76fcb6f8b7d7e6d56fddf46bc25c8feed93eff2bc6c55",
+   "acc0": "8d8209eb4f6abf9e59c7dbcd1aa31bd8319c464699c0a02bd8d7953e0d7663ba",
+   "mass0": "46eca0f5524df15d8dd76fcb6f8b7d7e6d56fddf46bc25c8feed93eff2bc6c55",
+   "part1": "00f65ea68337b772134a2dfceba74b06a3d8e883831f75ff29091f90cb921fb1",
+   "lse1": "6bb262219be5d1e3ab3eb310ad31835fee6b4f414ea8460650a072b9d4446f0d",
+   "acc1": "15943c137eedb5b1adf704ef66db8ad7c1b873eda96206ce20131be0a9839644",
+   "mass1": "a79e68414c8fc16d45d4ddb09085b05a3bc89d74902e6cce2c36ad726f1cc7f9",
+   "dest": "e626ad81d0c3316f176da9f2ca42285c40fe0c51de804d8253b691e81b663b20"
+  },
+  "default stream selection": true,
+  "launch on a made stream while the default stream is occupied: partial": {
+   "read": [
+    "866bed34dd8137d065d22ad01c157c63eeb165a903ee21fd543c704795567aa1",
+    "4560f22dbd7e8311bf4cd4a177f596d729d00b0e50a4f177dd4f6fe29aeff32c"
+   ],
+   "expected_when_idle": [
+    "866bed34dd8137d065d22ad01c157c63eeb165a903ee21fd543c704795567aa1",
+    "4560f22dbd7e8311bf4cd4a177f596d729d00b0e50a4f177dd4f6fe29aeff32c"
+   ],
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on the default stream while a made stream is occupied: partial": {
+   "read": [
+    "b8f952526c9a3a82f35cc1328c14308092c87abb6cbc4f519cb426dd35fb23be",
+    "9a562805fba7e69a7c14bf227243d2dbc9e66e1db4102c2feea8102855a8e685"
+   ],
+   "expected_when_idle": [
+    "b8f952526c9a3a82f35cc1328c14308092c87abb6cbc4f519cb426dd35fb23be",
+    "9a562805fba7e69a7c14bf227243d2dbc9e66e1db4102c2feea8102855a8e685"
+   ],
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread with no stream set while its starter's stream is occupied: partial": {
+   "read": [
+    "8981b32105293fd62a17f6effedb744a4784b57677e2475de248e2a2bd5c7513",
+    "71957acbea1c0632416a33ed9561eb3385d977978c65229e773172b3cb4f4690"
+   ],
+   "expected_when_idle": [
+    "8981b32105293fd62a17f6effedb744a4784b57677e2475de248e2a2bd5c7513",
+    "71957acbea1c0632416a33ed9561eb3385d977978c65229e773172b3cb4f4690"
+   ],
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread on its own stream while the default stream is occupied: partial": {
+   "read": [
+    "ca6993ff2088d23f6b05f7b09ea6c571afe701d0c011e64ef736e4ed06386b87",
+    "7311864d22ef8e02df9681a9baa97ac51cb9c7a57c06baa292aa11d85181735e"
+   ],
+   "expected_when_idle": [
+    "ca6993ff2088d23f6b05f7b09ea6c571afe701d0c011e64ef736e4ed06386b87",
+    "7311864d22ef8e02df9681a9baa97ac51cb9c7a57c06baa292aa11d85181735e"
+   ],
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on a made stream while the default stream is occupied: whole": {
+   "read": "8677195eca963e7d8fab93346a463f897c5374d43f5ef22efda56c67da085c03",
+   "expected_when_idle": "8677195eca963e7d8fab93346a463f897c5374d43f5ef22efda56c67da085c03",
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on the default stream while a made stream is occupied: whole": {
+   "read": "a37ced07e9e613ea4a802c5475540eae09d9cd37d47a528120b499a00f0c5859",
+   "expected_when_idle": "a37ced07e9e613ea4a802c5475540eae09d9cd37d47a528120b499a00f0c5859",
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread with no stream set while its starter's stream is occupied: whole": {
+   "read": "a8fd5925d0b1b22d38053c3c8c2146c90296c82761e113df41ffb10e748dca23",
+   "expected_when_idle": "a8fd5925d0b1b22d38053c3c8c2146c90296c82761e113df41ffb10e748dca23",
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread on its own stream while the default stream is occupied: whole": {
+   "read": "31261cf3704632ddc78b73b62cadfb9c94ef2ed211b84b2ca7d67a452c3635d9",
+   "expected_when_idle": "31261cf3704632ddc78b73b62cadfb9c94ef2ed211b84b2ca7d67a452c3635d9",
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on a made stream while the default stream is occupied: update": {
+   "read": {
+    "part0": "c389b117f6e2606ae75c8756f954f95dc86f6d1ea188158dde26e0f768fbe0ad",
+    "lse0": "e0b94c98a0712c6684d5e483d5df448082ffb0deaaf008b33979b3e6b8075f70",
+    "acc0": "ac26d6396d0db4b3fb5a4d076a2619c797f1fccf0ce5229ee11cde5aee4396f0",
+    "mass0": "e0b94c98a0712c6684d5e483d5df448082ffb0deaaf008b33979b3e6b8075f70",
+    "part1": "f22f95ba437ffcf7d7449b0836906520db12fc68641818adb3865a84a7982c3a",
+    "lse1": "bfaac266bc66691bf67a393a30197499c15cb9c1046918d137c2223a42b1c286",
+    "acc1": "6e0368c375d25a0fc8928a183aa542b2643e61c7c11b6dba0e1da304074b11d9",
+    "mass1": "9a7c17a24816f7a82e63c7c1df0eaca9ced0aad989e0b7134e44b218fe638260",
+    "dest": "1fc2ecde6ea2b16d2f4bd02375d2f7a6c260524e5cc62ea15998b1d8f81781dc"
+   },
+   "expected_when_idle": {
+    "part0": "c389b117f6e2606ae75c8756f954f95dc86f6d1ea188158dde26e0f768fbe0ad",
+    "lse0": "e0b94c98a0712c6684d5e483d5df448082ffb0deaaf008b33979b3e6b8075f70",
+    "acc0": "ac26d6396d0db4b3fb5a4d076a2619c797f1fccf0ce5229ee11cde5aee4396f0",
+    "mass0": "e0b94c98a0712c6684d5e483d5df448082ffb0deaaf008b33979b3e6b8075f70",
+    "part1": "f22f95ba437ffcf7d7449b0836906520db12fc68641818adb3865a84a7982c3a",
+    "lse1": "bfaac266bc66691bf67a393a30197499c15cb9c1046918d137c2223a42b1c286",
+    "acc1": "6e0368c375d25a0fc8928a183aa542b2643e61c7c11b6dba0e1da304074b11d9",
+    "mass1": "9a7c17a24816f7a82e63c7c1df0eaca9ced0aad989e0b7134e44b218fe638260",
+    "dest": "1fc2ecde6ea2b16d2f4bd02375d2f7a6c260524e5cc62ea15998b1d8f81781dc"
+   },
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on the default stream while a made stream is occupied: update": {
+   "read": {
+    "part0": "2daf498809a978b4b4301a6518320d5cd2a413e93f8c6222a36f95303b84d0c2",
+    "lse0": "ab85f2e6c6d858ac531f910343e4221b46acf0aaa60236a08d40e822608f8546",
+    "acc0": "ca882315cea34192e919bc841f12c228de751b5a012d8e149f334df5e91b8f4c",
+    "mass0": "ab85f2e6c6d858ac531f910343e4221b46acf0aaa60236a08d40e822608f8546",
+    "part1": "f0d5cc29e16b207790fa5688c2a8e452e4e4c314a68b68a12f17edbfc2eaa54d",
+    "lse1": "00b900ba277dba2363724cd81f0fd35893bd28dc8e5fb1246b6ee801253ee0db",
+    "acc1": "828de25145e5e5c7858cb1fc07512da6109872ef5a707851a8e73d1adb34eaa4",
+    "mass1": "9ffe4b4d3111eaf4807465ed273c40222d60fcc185b759eac5517d217a9cf453",
+    "dest": "0b0c55d9bbeb795fb4992e595c6dd72d82a51953cf3417bd1f71d79f0a6b7bc4"
+   },
+   "expected_when_idle": {
+    "part0": "2daf498809a978b4b4301a6518320d5cd2a413e93f8c6222a36f95303b84d0c2",
+    "lse0": "ab85f2e6c6d858ac531f910343e4221b46acf0aaa60236a08d40e822608f8546",
+    "acc0": "ca882315cea34192e919bc841f12c228de751b5a012d8e149f334df5e91b8f4c",
+    "mass0": "ab85f2e6c6d858ac531f910343e4221b46acf0aaa60236a08d40e822608f8546",
+    "part1": "f0d5cc29e16b207790fa5688c2a8e452e4e4c314a68b68a12f17edbfc2eaa54d",
+    "lse1": "00b900ba277dba2363724cd81f0fd35893bd28dc8e5fb1246b6ee801253ee0db",
+    "acc1": "828de25145e5e5c7858cb1fc07512da6109872ef5a707851a8e73d1adb34eaa4",
+    "mass1": "9ffe4b4d3111eaf4807465ed273c40222d60fcc185b759eac5517d217a9cf453",
+    "dest": "0b0c55d9bbeb795fb4992e595c6dd72d82a51953cf3417bd1f71d79f0a6b7bc4"
+   },
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread with no stream set while its starter's stream is occupied: update": {
+   "read": {
+    "part0": "dfafae7bc133f9b8d465adc3fdfc29cc7bc51730058b9dc72244b0a0052e7dd1",
+    "lse0": "acf59ad77c4871ebd72fcc907a44d1774cf4e7e433d9ed6901e1ea33b0c4df78",
+    "acc0": "b4c0498fd4a01f4af74ced5921ff6b6beeb7224a850aed833dbfa074377cef26",
+    "mass0": "acf59ad77c4871ebd72fcc907a44d1774cf4e7e433d9ed6901e1ea33b0c4df78",
+    "part1": "8b840a20351bd51d8c1932258c4f9e1217d83108f02c67cb83d220c6a1e1ec79",
+    "lse1": "87f1f4bb6855febf114be69aef2cf5ffeb4e1fc99735fb8943f5cd76605bfb56",
+    "acc1": "ac004189f250ee3ba8e404735cfa14caf7bd46b7914d0eb04959ba7393facb00",
+    "mass1": "152538b928ef597dc267f2f5c8654a8f27c9f6059ba5a7144d3b21c69a3b6f9a",
+    "dest": "c1a3e591cfec630e4abc0545ae3c1100baccb2488cf2c2485ab6e1307956060b"
+   },
+   "expected_when_idle": {
+    "part0": "dfafae7bc133f9b8d465adc3fdfc29cc7bc51730058b9dc72244b0a0052e7dd1",
+    "lse0": "acf59ad77c4871ebd72fcc907a44d1774cf4e7e433d9ed6901e1ea33b0c4df78",
+    "acc0": "b4c0498fd4a01f4af74ced5921ff6b6beeb7224a850aed833dbfa074377cef26",
+    "mass0": "acf59ad77c4871ebd72fcc907a44d1774cf4e7e433d9ed6901e1ea33b0c4df78",
+    "part1": "8b840a20351bd51d8c1932258c4f9e1217d83108f02c67cb83d220c6a1e1ec79",
+    "lse1": "87f1f4bb6855febf114be69aef2cf5ffeb4e1fc99735fb8943f5cd76605bfb56",
+    "acc1": "ac004189f250ee3ba8e404735cfa14caf7bd46b7914d0eb04959ba7393facb00",
+    "mass1": "152538b928ef597dc267f2f5c8654a8f27c9f6059ba5a7144d3b21c69a3b6f9a",
+    "dest": "c1a3e591cfec630e4abc0545ae3c1100baccb2488cf2c2485ab6e1307956060b"
+   },
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread on its own stream while the default stream is occupied: update": {
+   "read": {
+    "part0": "6d95911dc305d4f297a5e5f57127f75978b3567bd883b484844ec353ca6248d2",
+    "lse0": "e64c006b4ddabf32af3f59461d255a43b64b2ba37c3a8de4c6801cc517eec411",
+    "acc0": "166e56ff922169964dae5b87d57066c829d5253c1bb996eab5f200986d957568",
+    "mass0": "e64c006b4ddabf32af3f59461d255a43b64b2ba37c3a8de4c6801cc517eec411",
+    "part1": "8420f3260ff00ca8c9ea8b09c0b7862766683c39ae8af7189047295840add0a0",
+    "lse1": "5fd76a088f489886a831c84ff7a42b426477c3f34618cecc96d4c974c8d7cec4",
+    "acc1": "971a9d44ad20a47df5d4dc859fb4cbc5eeb0cbdd1a47338a430a47ca60c53a08",
+    "mass1": "9af4fbae36cb3cf373a1cebf6d259ef15d4133752dfba4a9a1554c88d24ceac6",
+    "dest": "86ddb42657395d3338dbb0a126e9eb73b7d1aedde10bcfab4145c4e1e56f8848"
+   },
+   "expected_when_idle": {
+    "part0": "6d95911dc305d4f297a5e5f57127f75978b3567bd883b484844ec353ca6248d2",
+    "lse0": "e64c006b4ddabf32af3f59461d255a43b64b2ba37c3a8de4c6801cc517eec411",
+    "acc0": "166e56ff922169964dae5b87d57066c829d5253c1bb996eab5f200986d957568",
+    "mass0": "e64c006b4ddabf32af3f59461d255a43b64b2ba37c3a8de4c6801cc517eec411",
+    "part1": "8420f3260ff00ca8c9ea8b09c0b7862766683c39ae8af7189047295840add0a0",
+    "lse1": "5fd76a088f489886a831c84ff7a42b426477c3f34618cecc96d4c974c8d7cec4",
+    "acc1": "971a9d44ad20a47df5d4dc859fb4cbc5eeb0cbdd1a47338a430a47ca60c53a08",
+    "mass1": "9af4fbae36cb3cf373a1cebf6d259ef15d4133752dfba4a9a1554c88d24ceac6",
+    "dest": "86ddb42657395d3338dbb0a126e9eb73b7d1aedde10bcfab4145c4e1e56f8848"
+   },
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on a made stream while the default stream is occupied: CK partial": {
+   "read": [
+    "120a4501b1ff6817b92b1ed0c4f384fed961a00cf39b40cdd40692544d48f0f8",
+    "4273f9b4a7d89224818c38ebb69b37746061a2cd7f098ef5f9b20579850c417d"
+   ],
+   "expected_when_idle": [
+    "120a4501b1ff6817b92b1ed0c4f384fed961a00cf39b40cdd40692544d48f0f8",
+    "4273f9b4a7d89224818c38ebb69b37746061a2cd7f098ef5f9b20579850c417d"
+   ],
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch on the default stream while a made stream is occupied: CK partial": {
+   "read": [
+    "2fa52ae8159f11bc47c1ad908bb23661509c363cdc9ab347d12affa846e1b31f",
+    "c3e50096a99a08de32c7e9fab3370a6615d103e78abf0cfdb1e5bb1c0530c072"
+   ],
+   "expected_when_idle": [
+    "2fa52ae8159f11bc47c1ad908bb23661509c363cdc9ab347d12affa846e1b31f",
+    "c3e50096a99a08de32c7e9fab3370a6615d103e78abf0cfdb1e5bb1c0530c072"
+   ],
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread with no stream set while its starter's stream is occupied: CK partial": {
+   "read": [
+    "4d0531be82f49ee867eea3a0638d0544c54d1c033f62be10fa42d818640ec9f2",
+    "00b269855312ae8be9adfc4acace15f5d2390ccf6255b9adb5be9de1f13d4a26"
+   ],
+   "expected_when_idle": [
+    "4d0531be82f49ee867eea3a0638d0544c54d1c033f62be10fa42d818640ec9f2",
+    "00b269855312ae8be9adfc4acace15f5d2390ccf6255b9adb5be9de1f13d4a26"
+   ],
+   "right": true,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "launch in a thread on its own stream while the default stream is occupied: CK partial": {
+   "read": [
+    "8314f20ab09e75cb0c478d5790963891f5d0ea9a38b68316281350bdda8a4b03",
+    "a4ce65a981946c8adf8642f14f5bd6a6c487f133929d9714f0603cfb04a342a9"
+   ],
+   "expected_when_idle": [
+    "8314f20ab09e75cb0c478d5790963891f5d0ea9a38b68316281350bdda8a4b03",
+    "a4ce65a981946c8adf8642f14f5bd6a6c487f133929d9714f0603cfb04a342a9"
+   ],
+   "right": true,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "control: a launch on the occupied stream is read as wrong on a made stream": {
+   "read": [
+    "8314f20ab09e75cb0c478d5790963891f5d0ea9a38b68316281350bdda8a4b03",
+    "a4ce65a981946c8adf8642f14f5bd6a6c487f133929d9714f0603cfb04a342a9"
+   ],
+   "expected_when_idle": [
+    "c4aa9927a14673284c26efffb8f3d6d7ea9698b77488ef470021b3cb542c9536",
+    "6d524e1fc7668855a05a824b82d7fc79c6e8c9ec4e0524422513f8bf4f3fad7f"
+   ],
+   "right": false,
+   "calling_stream_is_default": false,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "control: a launch on the occupied stream is read as wrong on the default stream": {
+   "read": [
+    "120a4501b1ff6817b92b1ed0c4f384fed961a00cf39b40cdd40692544d48f0f8",
+    "4273f9b4a7d89224818c38ebb69b37746061a2cd7f098ef5f9b20579850c417d"
+   ],
+   "expected_when_idle": [
+    "82264a4b0c2b0fdc639e712744f045be8efcf1e08314fc4672dae0ea4fb0db08",
+    "c9640bd599be724fc4f54bcb789a60a8fcd2b805c2d5e52c4d6084f157782f5e"
+   ],
+   "right": false,
+   "calling_stream_is_default": true,
+   "other_stream_occupied_before": true,
+   "other_stream_occupied_when_read": true,
+   "stream_selection": true
+  },
+  "capture and replay: whole": {
+   "replayed": [
+    "880f207c3c87dfb5782310528378e2c56e4c4e4afca6b6ffcb0324570650a729"
+   ],
+   "outside_a_graph": [
+    "880f207c3c87dfb5782310528378e2c56e4c4e4afca6b6ffcb0324570650a729"
+   ],
+   "right": true,
+   "stream_selection_during_capture": true
+  },
+  "capture and replay: partial": {
+   "replayed": [
+    "880f207c3c87dfb5782310528378e2c56e4c4e4afca6b6ffcb0324570650a729",
+    "3f0cb4dd86159b504c393ae3d6c15fc7500c8628049b8e196596c69d62be71f1"
+   ],
+   "outside_a_graph": [
+    "880f207c3c87dfb5782310528378e2c56e4c4e4afca6b6ffcb0324570650a729",
+    "3f0cb4dd86159b504c393ae3d6c15fc7500c8628049b8e196596c69d62be71f1"
+   ],
+   "right": true,
+   "stream_selection_during_capture": true
+  },
+  "capture and replay: update": {
+   "replayed": [
+    "28b912d944184e5c725ee4e58b95c9026f16c4b1c948e1ef0dc1f80070dc0fa8",
+    "666f084e3db2d9502be9e1cf9a02aa7974f1214d1897e662566d93bc5ad06346",
+    "de68e433c4a43b1d646bd13d7b0dd949e1ad71a46cc2d2627997777b29f22bcd"
+   ],
+   "outside_a_graph": [
+    "28b912d944184e5c725ee4e58b95c9026f16c4b1c948e1ef0dc1f80070dc0fa8",
+    "666f084e3db2d9502be9e1cf9a02aa7974f1214d1897e662566d93bc5ad06346",
+    "de68e433c4a43b1d646bd13d7b0dd949e1ad71a46cc2d2627997777b29f22bcd"
+   ],
+   "right": true,
+   "stream_selection_during_capture": true
+  },
+  "capture and replay: ck": {
+   "replayed": [
+    "c527d9ad44bc3947b0329ce6b8126711e763c7199cb95f98b0c2d68ad8615dd6",
+    "ffec05b567d7c4c7bf643fd2d5052b4c9ced80a44befa5779591800080198f25"
+   ],
+   "outside_a_graph": [
+    "c527d9ad44bc3947b0329ce6b8126711e763c7199cb95f98b0c2d68ad8615dd6",
+    "ffec05b567d7c4c7bf643fd2d5052b4c9ced80a44befa5779591800080198f25"
+   ],
+   "right": true,
+   "stream_selection_during_capture": true
+  },
+  "what bad input raises": {
+   "requires_grad": "ValueError: Ring requires inference tensors on one CUDA device",
+   "host tensors": "ValueError: Ring requires inference tensors on one CUDA device",
+   "one host tensor": "ValueError: Ring requires inference tensors on one CUDA device",
+   "another scale": "ValueError: Ring attention requires the standard 1/sqrt(128) scale",
+   "misaligned values": "ValueError: Ring requires aligned CUDA BF16 [B,H,S,128] inputs",
+   "update with requires_grad": "ValueError: Ring requires inference tensors on one CUDA device"
+  }
+ },
+ "errors": {},
+ "setup": {
+  "flash_attention": "/home/jed/comfy-vibe-station/lanes/kitchen-dispatch-2374-20261229T1754Z/candidate/dinkster_kitchen/flash_attention.py",
+  "flash_attention_sha256": "e8422da1a876ac7480dad459cb02dafa6458d23ee6490d012f7e0ec4b51e53a8",
+  "extension": "/home/jed/comfy-vibe-station/lanes/kitchen-dispatch-2374-20261229T1754Z/candidate/dinkster_kitchen/backends/cuda/_C.abi3.so",
+  "extension_sha256": "6c89a4f5d292e2e24becbccf182b3b464f681fa9caf9bb0f88c89006de6ba5e2",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "capability": [
+   12,
+   0
+  ],
+  "allocator": "native",
+  "raw_stream_removed": false,
+  "raw_stream": true,
+  "has_ring_stream": true,
+  "has_ck": true
+ },
+ "seconds": 53.46314549446106
+}

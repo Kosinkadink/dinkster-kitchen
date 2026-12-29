@@ -1,0 +1,9 @@
+gpu-claim: holding gpu0 (GPU-87db989a-530b-1702-e17d-3edb75b378e6) after 0s wait
+began 2026-12-29T19:18:47Z
+NVIDIA GeForce RTX 5070 Ti, GPU-87db989a-530b-1702-e17d-3edb75b378e6, 60 MiB, 16303 MiB
+=== settle1-reference: exit 0 after 171 s
+=== settle1-candidate: exit 0 after 171 s
+=== settle2-candidate: exit 0 after 171 s
+=== settle2-reference: exit 0 after 171 s
+ended 2026-12-29T19:30:11Z
+LAUNCH-DONE
