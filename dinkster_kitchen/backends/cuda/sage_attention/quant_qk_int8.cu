@@ -645,6 +645,66 @@ __global__ __launch_bounds__(128, 4) void quant_k_kernel(
       stride_n);
 }
 
+// A scale covers two keys out of every eight in a tile. Share that group
+// across eight warps so a Turing warp keeps only two or four rows in registers.
+template <typename T, int D, int Tile>
+__global__ void quant_k_turing(const T *in, int8_t *out, float *scales,
+                               const int *anchors, int length, int heads,
+                               int64_t sb, int64_t sh, int64_t sn) {
+  const int bh = blockIdx.z * heads + blockIdx.y;
+  const int tile = blockIdx.x / 4, group = blockIdx.x % 4;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  in += blockIdx.z * sb + blockIdx.y * sh;
+  out += int64_t(bh) * length * D;
+  const int anchor = anchors[bh];
+  constexpr int rows = Tile / 32;
+  float values[D / 128][rows][4];
+  float mx = 0.f;
+#pragma unroll
+  for (int half = 0; half < D / 128; ++half) {
+    const int channel = half * 128 + lane * 4;
+    float bias[4] = {};
+    if (anchor >= 0) VectorLoader4<T>::load(in + int64_t(anchor) * sn + channel, bias);
+#pragma unroll
+    for (int j = 0; j < rows; ++j) {
+      const int i = j * 8 + warp;
+      const int row = tile * Tile + (i / 2) * 8 + group * 2 + i % 2;
+      float *v = values[half][j];
+      if (row < length) {
+        VectorLoader4<T>::load(in + int64_t(row) * sn + channel, v);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) v[c] -= bias[c];
+        if constexpr (D == 128) convrot128(v);
+        else convrot128_plain(v);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) mx = fmaxf(mx, fabsf(v[c]));
+      }
+    }
+  }
+  __shared__ float maxima[8];
+  mx = warp_reduce_fmax(mx);
+  if (lane == 0) maxima[warp] = mx;
+  __syncthreads();
+  mx = warp_reduce_fmax(maxima[lane % 8]);
+  const float scale = mx / 127.f + 1e-7f;
+  if (threadIdx.x == 0) scales[int64_t(bh) * gridDim.x + blockIdx.x] = scale;
+  const float inv_scale = 1.f / scale;
+#pragma unroll
+  for (int j = 0; j < rows; ++j) {
+    const int i = j * 8 + warp;
+    const int row = tile * Tile + (i / 2) * 8 + group * 2 + i % 2;
+    if (row < length) {
+#pragma unroll
+      for (int half = 0; half < D / 128; ++half) {
+        const float *v = values[half][j];
+        store4_i8(out + int64_t(row) * D + half * 128 + lane * 4,
+                  quant_int8_rcp(v[0], inv_scale), quant_int8_rcp(v[1], inv_scale),
+                  quant_int8_rcp(v[2], inv_scale), quant_int8_rcp(v[3], inv_scale));
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Fused Q+K kernel – fallback for non-standard tile configs.
 // blockIdx.x < q_oblk_count  →  Q path
@@ -748,6 +808,37 @@ extern "C" void launch_quant_qk_per_thread_int8(
   if (anchor_error != cudaSuccess) {
     throw std::runtime_error(std::string("detect_k_anchor kernel launch failed: ") +
                              cudaGetErrorString(anchor_error));
+  }
+
+  const bool cache_keys = C == 128 && BLKK == 128 && Lq <= 4 && Lk >= 2048;
+  const bool cross_keys = C == 256 && BLKK == 64 && Lq <= 256 && Lk >= 4096;
+  if (cache_keys || cross_keys) {
+    int device, major, minor;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major == 7 &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && minor == 5) {
+      const dim3 gq(q_oblk, H_q, B), gk(k_oblk * 4, H_kv, B);
+      DISPATCH_FP_DTYPE(input_dtype_code, T, [&] {
+        if (cache_keys) {
+          quant_q_kernel<T, 4, 128, 32, 1, 128, true><<<gq, 128, 0, stream>>>(
+              static_cast<const T *>(q), static_cast<int8_t *>(q_int8), static_cast<float *>(q_scale),
+              Lq, C, H_q, q_sc_per_h, q_stride_b, q_stride_h, q_stride_n);
+          quant_k_turing<T, 128, 128><<<gk, 256, 0, stream>>>(
+              static_cast<const T *>(k), static_cast<int8_t *>(k_int8), static_cast<float *>(k_scale),
+              anchor_ptr, Lk, H_kv, k_stride_b, k_stride_h, k_stride_n);
+        } else {
+          quant_q_kernel<T, 2, 128, 16, 2, 129, true><<<gq, 128, 0, stream>>>(
+              static_cast<const T *>(q), static_cast<int8_t *>(q_int8), static_cast<float *>(q_scale),
+              Lq, C, H_q, q_sc_per_h, q_stride_b, q_stride_h, q_stride_n);
+          quant_k_turing<T, 256, 64><<<gk, 256, 0, stream>>>(
+              static_cast<const T *>(k), static_cast<int8_t *>(k_int8), static_cast<float *>(k_scale),
+              anchor_ptr, Lk, H_kv, k_stride_b, k_stride_h, k_stride_n);
+        }
+      });
+      const auto status = cudaGetLastError();
+      if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+      return;
+    }
   }
 
 #define LAUNCH_SPLIT(T, NR, NL, BQ, WQ, BK, WK, CT, ROT, A4)                   \
@@ -865,4 +956,37 @@ extern "C" void launch_quant_qk_per_thread_int8(
 #undef DISPATCH_C128
 #undef DISPATCH_C256
 #undef DO
+}
+
+namespace {
+// Fixed H128 rotations and no sequence-wide centering: a sealed page never changes.
+__global__ void quant_k_decode_pages(
+    const nv_bfloat16* k, int8_t* out, float* scales, const int64_t* position,
+    int B, int H, int capacity, int pages, int page_size, bool initialize) {
+  const int b = blockIdx.z / H, h = blockIdx.z % H;
+  const int length = static_cast<int>(position[0]);
+  const int page = initialize ? blockIdx.y : max(0, (length - 1) / page_size - 1) + blockIdx.y;
+  if (page >= pages || page * page_size >= length) return;
+  const int live = min(page_size, length - page * page_size);
+  const int64_t dst = (static_cast<int64_t>(b) * pages + page) * H + h;
+  const int source_row = initialize ? page * page_size : page * page_size % capacity;
+  process_k<nv_bfloat16, 8, 64, 2, 129, true>(
+      k + ((static_cast<int64_t>(b) * H + h) * capacity + source_row) * 256,
+      out + dst * page_size * 256, scales + dst * (page_size / 64) * 4,
+      blockIdx.x, live, 256, -1, 256);
+}
+}
+
+extern "C" void launch_int8_decode_quant_q(
+    const void* q, int8_t* out, float* scales, int B, int H, int rows, cudaStream_t stream) {
+  quant_q_kernel<nv_bfloat16, 2, 128, 16, 2, 129, true><<<dim3(8, H, B), 128, 0, stream>>>(
+      static_cast<const nv_bfloat16*>(q), out, scales, rows, 256, H, 64,
+      static_cast<int64_t>(H) * rows * 256, static_cast<int64_t>(rows) * 256, 256);
+}
+
+extern "C" void launch_int8_decode_quant_k(
+    const void* k, int8_t* out, float* scales, const int64_t* position,
+    int B, int H, int capacity, int pages, int page_size, bool initialize, cudaStream_t stream) {
+  quant_k_decode_pages<<<dim3(page_size / 64, initialize ? pages : 2, B * H), 128, 0, stream>>>(
+      static_cast<const nv_bfloat16*>(k), out, scales, position, B, H, capacity, pages, page_size, initialize);
 }
