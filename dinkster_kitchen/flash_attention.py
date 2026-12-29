@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from functools import cache
 
 import torch
 
@@ -14,12 +15,38 @@ else:
 _MINIMUM_CAPABILITY = (8, 0)
 
 
+@cache
+def _ring_capability(device):
+    # Tensor devices have explicit indices, including on mixed-SM hosts.
+    return torch.cuda.get_device_capability(device)
+
+
+def _ring_stream(device):
+    # Query the calling thread on every launch, including during graph capture.
+    raw = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    if raw is not None and device.index is not None:
+        return raw(device.index)
+    return torch.cuda.current_stream().cuda_stream
+
+
 def _ring_inputs(*tensors):
     device = tensors[0].device
-    if device.type != "cuda" or any(t.device != device or t.requires_grad for t in tensors):
-        raise ValueError("Ring requires inference tensors on one CUDA device")
-    if _hip_backend or not hasattr(_cuda_backend._C, "ring_partial") or torch.cuda.get_device_capability(device) < (8, 0):
+    plain = True
+    for t in tensors:
+        if device.type != "cuda" or t.device != device or t.requires_grad:
+            raise ValueError("Ring requires inference tensors on one CUDA device")
+        if type(t) is not torch.Tensor or t.layout != torch.strided or t.is_conj():
+            plain = False
+    if (
+        _hip_backend
+        or not hasattr(_cuda_backend._C, "ring_partial")
+        or _ring_capability(device) < _MINIMUM_CAPABILITY
+    ):
         raise RuntimeError("Ring requires the Kitchen CUDA extension on SM80 or newer")
+    # Both callers consume the map inside this device's guard. Plain inputs
+    # need no further current-device queries. Each argument gets a new capsule.
+    if plain and not torch.overrides.has_torch_function(tensors):
+        return map(torch.utils.dlpack.to_dlpack, tensors)
     return map(_cuda_backend._wrap_for_dlpack, tensors)
 
 
@@ -61,7 +88,7 @@ def _ring_attention(q, k, v, scale, *, ck_int8, partial):
         _cuda_backend._C.ring_partial(
             *inputs, _cuda_backend._wrap_for_dlpack(out),
             _cuda_backend._wrap_for_dlpack(lse) if partial else None,
-            128**-0.5, torch.cuda.current_stream().cuda_stream, scratch,
+            128**-0.5, _ring_stream(q.device), scratch,
         )
     out = out.transpose(1, 2)
     return (out, lse) if partial else out
@@ -81,7 +108,7 @@ def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
     with torch.cuda.device(acc.device):
         a, weights, rows, mass, dest = inputs
         _cuda_backend._C.ring_update(
-            a, weights, rows, mass, step, dest, out is not None, torch.cuda.current_stream().cuda_stream,
+            a, weights, rows, mass, step, dest, out is not None, _ring_stream(acc.device),
         )
 
 
