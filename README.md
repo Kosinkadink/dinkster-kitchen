@@ -8,10 +8,9 @@ This repository is the Dinkster fork of
 [Comfy-Org/comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen). The
 distribution is published as `dinkster-kitchen` and the importable package is
 renamed `dinkster_kitchen`, so this fork installs side by side with the
-upstream `comfy-kitchen` distribution without touching its files. Fork
-releases use the upstream version plus a `.postN` suffix (for example upstream
-`0.2.35` ships as fork `0.2.35.post1`) for fork-only changes made between
-upstream syncs.
+upstream `comfy-kitchen` distribution without touching its files. Dinkster
+Kitchen uses its own three-part release numbers. Check the release notes for
+the upstream revision included in a release.
 
 Sync upstream changes with:
 
