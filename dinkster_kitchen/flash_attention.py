@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from functools import cache
 
 import torch
 
@@ -12,6 +13,103 @@ else:
     _hip_backend = None
 
 _MINIMUM_CAPABILITY = (8, 0)
+
+
+@cache
+def _ring_capability(device):
+    # Tensor devices have explicit indices, including on mixed-SM hosts.
+    return torch.cuda.get_device_capability(device)
+
+
+def _ring_stream(device):
+    # Query the calling thread on every launch, including during graph capture.
+    raw = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    if raw is not None and device.index is not None:
+        return raw(device.index)
+    return torch.cuda.current_stream().cuda_stream
+
+
+def _ring_inputs(*tensors):
+    device = tensors[0].device
+    plain = True
+    for t in tensors:
+        if device.type != "cuda" or t.device != device or t.requires_grad:
+            raise ValueError("Ring requires inference tensors on one CUDA device")
+        if type(t) is not torch.Tensor or t.layout != torch.strided or t.is_conj():
+            plain = False
+    if (
+        _hip_backend
+        or not hasattr(_cuda_backend._C, "ring_partial")
+        or _ring_capability(device) < _MINIMUM_CAPABILITY
+    ):
+        raise RuntimeError("Ring requires the Kitchen CUDA extension on SM80 or newer")
+    # Both callers consume the map inside this device's guard. Plain inputs
+    # need no further current-device queries. Each argument gets a new capsule.
+    if plain and not torch.overrides.has_torch_function(tensors):
+        return map(torch.utils.dlpack.to_dlpack, tensors)
+    return map(_cuda_backend._wrap_for_dlpack, tensors)
+
+
+def attend_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Whole noncausal BF16 [B,H,S,128] attention without a Ring LSE allocation."""
+    return _ring_attention(q, k, v, scale, ck_int8=False, partial=False)
+
+
+def ring_partial_bf16(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Attend over one noncausal partition of BF16 [B,H,S,128] keys and values.
+
+    Uses 1/sqrt(128). Returns BF16 [B,H,Q,128] backed by packed [B,Q,H,128]
+    rows and contiguous FP32 natural log-sum-exp [B,H,Q].
+    """
+    return _ring_attention(q, k, v, scale, ck_int8=False, partial=True)
+
+
+def ring_partial_ck_int8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None):
+    """Run CK INT8 over a BF16 Ring partition, with the same layout as ring_partial_bf16.
+
+    Transport stays BF16. Each call quantizes its own keys and values and
+    restores the key anchor in the natural log mass before ring_update.
+    """
+    return _ring_attention(q, k, v, scale, ck_int8=True, partial=True)
+
+
+def _ring_attention(q, k, v, scale, *, ck_int8, partial):
+    if scale is not None and scale != 128**-0.5:
+        raise ValueError("Ring attention requires the standard 1/sqrt(128) scale")
+    b, h, s, d = q.shape
+    inputs = _ring_inputs(q, k, v)
+    with torch.cuda.device(q.device):
+        scratch = None
+        if ck_int8:
+            size = _cuda_backend._C.ring_ck_bytes(b, h, s, k.size(2))
+            scratch = _cuda_backend._wrap_for_dlpack(q.new_empty((size,), dtype=torch.uint8))
+        out = q.new_empty((b, s, h, d))
+        lse = q.new_empty((b, h, s), dtype=torch.float32) if partial else None
+        _cuda_backend._C.ring_partial(
+            *inputs, _cuda_backend._wrap_for_dlpack(out),
+            _cuda_backend._wrap_for_dlpack(lse) if partial else None,
+            128**-0.5, _ring_stream(q.device), scratch,
+        )
+    out = out.transpose(1, 2)
+    return (out, lse) if partial else out
+
+
+def ring_update(acc, acc_lse, part, lse, step: int, out=None) -> None:
+    """Merge packed BF16 [B,S,H,128] rows and FP32 natural LSE [B,H,S] in place.
+
+    Step zero initializes both contiguous FP32 accumulators. Each accumulator
+    needs storage independent of the other accumulator and all inputs and
+    outputs. Disjoint slices of one allocation are valid. Supply a packed
+    BF16 output on the last step to round the joined rows without another copy.
+    Output rows must be disjoint and may only overlap part for an exact
+    in-place update. Read-only partial rows may broadcast.
+    """
+    inputs = _ring_inputs(acc, acc_lse, part, lse, part if out is None else out)
+    with torch.cuda.device(acc.device):
+        a, weights, rows, mass, dest = inputs
+        _cuda_backend._C.ring_update(
+            a, weights, rows, mass, step, dest, out is not None, _ring_stream(acc.device),
+        )
 
 
 def is_available(device: torch.device | None = None) -> bool:

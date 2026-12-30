@@ -5,7 +5,7 @@
 // d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5. DLPack-compatible launcher for the
 // Pure integer attention kernel: signed INT8 Q/K/V, unsigned INT8 softmax
 // probabilities, INT32 tensor-core P*V accumulation, and FP32 online-softmax
-// state. V scaling is fused and LSE is not returned.
+// state. V scaling is fused. Ring also returns the row mass.
 
 #include "qk_int_sv_i8_cuda.cuh"
 #include <math_constants.h>
@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 extern "C" bool launch_turing_cross_int8(int8_t*, int8_t*, int8_t*, void*, float*, float*, const float*,
     int, int, int, int, int, int, float, const float*, const float*, int64_t, int64_t, cudaStream_t);
@@ -29,7 +30,7 @@ namespace {
 
 template <int HEAD_DIM, int CTA_K, MaskMode mask_mode, typename DTypeOut,
           bool fuse_fp32_probabilities = true, int CTA_Q = 128,
-          typename Offset = uint32_t>
+          typename Offset = uint32_t, bool return_lse = false>
 void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
                  float *k_scale, float *v_scale, const void *mask,
                  int64_t mask_stride_b, int64_t mask_stride_h,
@@ -40,7 +41,8 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
                  int stride_seq_k, Offset stride_h_k, Offset stride_bz_v,
                  Offset stride_h_v, int stride_d_v, Offset stride_bz_o,
                  int stride_seq_o, Offset stride_h_o, float sm_scale,
-                 int batch_size, cudaStream_t stream, const float *mask_tile_bias) {
+                 int batch_size, cudaStream_t stream, const float *mask_tile_bias,
+                 float *lse = nullptr) {
   // Tiling constants — must match sage_attention.py and dlpack_bindings.cpp.
   // D>=128 otherwise needs too many live FP32 output accumulators per thread.
   // A 16-row warp tile halves that accumulator set.
@@ -56,7 +58,7 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
   auto kernel = qk_int_sv_i8_attn_kernel<
       CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DataType::kInt8,
       QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
-      DTypeOut, ComputeUnit::kCudaCore, mask_mode, false, true, false, false,
+      DTypeOut, ComputeUnit::kCudaCore, mask_mode, return_lse, true, false, false,
       fuse_fp32_probabilities, Offset>;
 
   cudaError_t error = cudaFuncSetAttribute(
@@ -72,7 +74,7 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
   dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
 
   kernel<<<grid, block, smem_max, stream>>>(
-      q, k, v, o, nullptr, q_scale, k_scale, v_scale, nullptr, mask,
+      q, k, v, o, lse, q_scale, k_scale, v_scale, nullptr, mask,
       mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,
       mask_dtype_code, qo_len, kv_len, num_kv_groups, stride_bz_q,
       stride_seq_q, stride_h_q, stride_bz_k, stride_seq_k, stride_h_k,
@@ -124,7 +126,50 @@ bool is_gtx16() {
 
 bool is_ampere(int sm) { return sm >= 80 && sm < 89; }
 
+// Centering K cancels within a partition but changes its weight relative to
+// other partitions. Restore Q dot anchor and convert log2 to natural log.
+__global__ void ring_ck_restore_lse(float *lse, const int *anchors,
+    const nv_bfloat16 *q, const nv_bfloat16 *k, int count, int heads, int rows,
+    int64_t qb, int64_t qh, int64_t qs, int64_t kb, int64_t kh, int64_t ks, float scale) {
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  if (i >= count) return;
+  const int lane = threadIdx.x % 32, bh = i / rows, anchor = anchors[bh];
+  float shift = 0.f;
+  if (anchor >= 0) {
+    const int b = bh / heads, h = bh % heads;
+    q += b * qb + h * qh + (i % rows) * qs;
+    k += b * kb + h * kh + anchor * ks;
+    for (int d = lane; d < 128; d += 32)
+      shift = fmaf(__bfloat162float(q[d]), __bfloat162float(k[d]), shift);
+    for (int delta = 16; delta; delta >>= 1)
+      shift += __shfl_xor_sync(0xffffffff, shift, delta);
+  }
+  if (!lane) lse[i] = fmaf(lse[i], 0.6931471805599453f, shift * scale);
+}
+
 } // anonymous namespace
+
+extern "C" void launch_ring_ck(int8_t *qi, int8_t *ki, int8_t *vi, float *qscale,
+    float *kscale, float *vscale, const int *anchors, const void *q, const void *k,
+    void *out, float *lse, int b, int h, int s, int n, int padded, int tile,
+    int64_t qb, int64_t qh, int64_t qs, int64_t kb, int64_t kh, int64_t ks,
+    float scale, cudaStream_t stream) {
+  auto launch = [&](auto width) {
+    launch_impl<128, decltype(width)::value, MaskMode::kNone, nv_bfloat16, false, 128, uint32_t, true>(
+        qi, ki, vi, static_cast<nv_bfloat16 *>(out), qscale, kscale, vscale,
+        nullptr, 0, 0, 0, 0, 0, s, n, h, 1, h * s * 128, 128, s * 128,
+        h * n * 128, 128, n * 128, h * padded * 128, padded * 128, padded,
+        h * s * 128, h * 128, 128, scale, b, stream, nullptr, lse);
+  };
+  if (tile == 128) launch(std::integral_constant<int, 128>{});
+  else launch(std::integral_constant<int, 64>{});
+  const int count = b * h * s;
+  ring_ck_restore_lse<<<(count + 3) / 4, 128, 0, stream>>>(lse, anchors,
+      static_cast<const nv_bfloat16 *>(q), static_cast<const nv_bfloat16 *>(k),
+      count, h, s, qb, qh, qs, kb, kh, ks, scale);
+  const auto error = cudaGetLastError();
+  if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 
 extern "C" bool launch_sage_attn_kernel(
     const void *q, const void *k, const void *v, void *o, const void *q_scale,

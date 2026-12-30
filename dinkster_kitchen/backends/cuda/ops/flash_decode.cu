@@ -96,6 +96,9 @@ static flash::DecodeParams decode_params(
     params.k_batch_stride = k_batch_stride;
     params.k_row_stride = k_row_stride;
     params.k_head_stride = k_head_stride;
+    params.v_batch_stride = k_batch_stride;
+    params.v_row_stride = k_row_stride;
+    params.v_head_stride = k_head_stride;
     params.kv_lengths = kv_lengths;
     params.b = batch;
     params.h = heads;
@@ -107,6 +110,89 @@ static flash::DecodeParams decode_params(
     params.scale_softmax_log2 = head_dim == 64 ? 0.18033688011112042f : (head_dim == 128 ? 0.12751743082871335f : 0.09016844005556021f);
     params.num_splits = num_splits;
     return params;
+}
+
+// One noncausal Ring partition. Keep the same key tile width as FA2: changing
+// it changes the order in which the online softmax rounds probabilities.
+template<int M, int N>
+static void partial_tile(const flash::DecodeParams& p, cudaStream_t stream) {
+    using Traits = Flash_fwd_kernel_traits<128, M, N, 4, cutlass::bfloat16_t>;
+    auto kernel = &flash::flash_decode_kernel<Traits, false, false, false>;
+    if constexpr (Traits::kSmemSize >= 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Traits::kSmemSize));
+    }
+    dim3 grid((p.seqlen_q + M - 1) / M, p.b, p.h);
+    kernel<<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+extern "C" void launch_ring_partial(
+    const void* q, const void* k, const void* v, void* out, float* lse,
+    int batch, int heads, int rows, int keys, float scale,
+    int64_t qb, int64_t qh, int64_t qs, int64_t kb, int64_t kh, int64_t ks,
+    int64_t vb, int64_t vh, int64_t vs, cudaStream_t stream) {
+    auto p = decode_params(q, k, v, nullptr, out, lse, nullptr, nullptr,
+                           batch, rows, heads, heads, keys, 128, 1,
+                           qb, qs, qh, kb, ks, kh, int64_t(rows) * heads * 128, heads * 128, 128);
+    p.v_batch_stride = vb;
+    p.v_head_stride = vh;
+    p.v_row_stride = vs;
+    p.scale_softmax = scale;
+    p.scale_softmax_log2 = scale * float(M_LOG2E);
+    int device, major, minor, sms;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    if (major < 8) throw std::runtime_error("BF16 Ring requires SM80 or newer");
+    if ((major == 8 && minor > 0) || major == 12) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        if (batch * heads * ((rows + 127) / 128) < 2 * sms) partial_tile<64, 64>(p, stream);
+        else partial_tile<128, 32>(p, stream);
+    } else {
+        partial_tile<128, 64>(p, stream);
+    }
+}
+
+// Each warp owns one packed head. Broadcast the previous row mass before
+// lane zero overwrites it. Empty partitions carry -inf and contribute nothing.
+__global__ void ring_update_kernel(
+    float* acc, float* acc_lse, const __nv_bfloat16* part, const float* lse, __nv_bfloat16* out,
+    int count, int rows, int heads, bool first,
+    int64_t pb, int64_t ps, int64_t ob, int64_t os) {
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (i >= count) return;
+    const int lane = threadIdx.x % 32;
+    const int h = i % heads, s = (i / heads) % rows, b = i / heads / rows;
+    const int j = (b * heads + h) * rows + s;
+    const float next = lse[j];
+    const float prev = __shfl_sync(0xffffffff, lane == 0 && !first ? acc_lse[j] : -INFINITY, 0);
+    const bool add = isfinite(next), keep = isfinite(prev);
+    const float peak = fmaxf(keep ? prev : -INFINITY, add ? next : -INFINITY);
+    const float a = keep ? __expf(prev - peak) : 0.f;
+    const float b_weight = add ? __expf(next - peak) : 0.f;
+    const float sum = a + b_weight;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+    if (lane == 0) acc_lse[j] = sum > 0.f ? peak + __logf(sum) : -INFINITY;
+    #pragma unroll
+    for (int d = lane; d < 128; d += 32) {
+        const int col = h * 128 + d;
+        const float old_value = keep ? acc[i * 128 + d] : 0.f;
+        const float value = add ? __bfloat162float(part[b * pb + s * ps + col]) : 0.f;
+        const float merged = (old_value * a + value * b_weight) * inv;
+        acc[i * 128 + d] = merged;
+        if (out) out[b * ob + s * os + col] = __float2bfloat16_rn(merged);
+    }
+}
+
+extern "C" void launch_ring_update(
+    float* acc, float* acc_lse, const void* part, const float* lse, void* out,
+    int batch, int rows, int heads, bool first,
+    int64_t pb, int64_t ps, int64_t ob, int64_t os, cudaStream_t stream) {
+    const int count = batch * rows * heads;
+    ring_update_kernel<<<(count + 3) / 4, 128, 0, stream>>>(
+        acc, acc_lse, static_cast<const __nv_bfloat16*>(part), lse, static_cast<__nv_bfloat16*>(out),
+        count, rows, heads, first, pb, ps, ob, os);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 extern "C" void launch_flash_decode(

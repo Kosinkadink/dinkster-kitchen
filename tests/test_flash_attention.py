@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -23,6 +25,123 @@ IS_TURING = (
     and torch.cuda.get_device_capability() == (7, 5)
 )
 DECODE_DTYPE = torch.float16 if IS_TURING else torch.bfloat16
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_uneven_partitions():
+    generator = torch.Generator(device="cuda").manual_seed(1064)
+    opts = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+    with torch.cuda.stream(torch.cuda.Stream()):
+        q = torch.randn(2, 133, 3, 3, 128, **opts)[:, :, 0].transpose(1, 2)
+        k = torch.randn(2, 115, 3, 128, **opts).transpose(1, 2)
+        v = torch.randn(2, 3, 115, 128, **opts)
+        acc = torch.full((2, 133, 3, 128), torch.nan, device="cuda")
+        mass = torch.full((2, 3, 133), torch.nan, device="cuda")
+        dest = q.new_zeros(2, 266, 3, 128)
+        scores = (q.float() @ k.float().transpose(-1, -2)) / 128**0.5
+        for step, span in enumerate((slice(0, 37), slice(37, None))):
+            part, lse = ck.ring_partial_bf16(q, k[:, :, span], v[:, :, span], 128**-0.5)
+            assert part.transpose(1, 2).is_contiguous() and part.dtype == torch.bfloat16
+            assert lse.is_contiguous() and lse.dtype == torch.float32
+            torch.testing.assert_close(lse, scores[..., span].logsumexp(-1), atol=2e-5, rtol=0)
+            ck.ring_update(acc, mass, part.transpose(1, 2), lse, step, dest[:, ::2] if step else None)
+        torch.testing.assert_close(mass, scores.logsumexp(-1), atol=2e-5, rtol=0)
+        expected = scores.softmax(-1) @ v.float()
+        torch.testing.assert_close(acc.transpose(1, 2), expected, atol=0.005, rtol=0.01)
+        assert torch.equal(dest[:, ::2], acc.bfloat16()) and not dest[:, 1::2].count_nonzero()
+        whole = ck.attend_bf16(q, k, v)
+        assert whole.transpose(1, 2).is_contiguous()
+        assert torch.equal(whole, ck.ring_partial_bf16(q, k, v)[0])
+        with pytest.raises(ValueError, match="scale"):
+            ck.attend_bf16(q, k, v, math.nextafter(128**-0.5, 1))
+        with pytest.raises(ValueError, match="scale"):
+            ck.ring_partial_bf16(q, k, v, 0.125)
+        with pytest.raises(ValueError, match="aligned"):
+            ck.ring_partial_bf16(q, k, v[..., 1:])
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_update_overlapping_rows():
+    acc = torch.zeros(2, 7, 3, 128, device="cuda")
+    mass = torch.zeros(2, 3, 7, device="cuda")
+    lse = torch.ones_like(mass)
+    storage = torch.ones(2, 14, 3, 128, dtype=torch.bfloat16, device="cuda")
+    part = storage[:, ::2]
+    dest = torch.empty_like(part)
+    for out in (
+        dest[:, :1].expand_as(part),
+        dest[:1].expand_as(part),
+        dest.as_strided(part.shape, (7 * 384, 383, 128, 1)),
+        dest.as_strided(part.shape, (384, 384, 128, 1)),
+        storage[:, 2:9],
+        storage.as_strided(part.shape, part.stride(), storage_offset=1),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            ck.ring_update(acc, mass, part, lse, 0, out)
+        assert not acc.count_nonzero() and not mass.count_nonzero()
+
+    for source in (part, part[:1, :1].expand_as(part)):
+        dest = storage[:, 1::2].zero_()
+        ck.ring_update(acc, mass, source, lse, 0, dest)
+        assert torch.equal(dest, part) and torch.equal(mass, lse)
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_update_overlapping_lse():
+    acc = torch.zeros(1, 7, 3, 128, device="cuda")
+    part = torch.ones_like(acc, dtype=torch.bfloat16)
+    buf = torch.arange(42, device="cuda", dtype=torch.float32)
+    before = buf.clone()
+    mass, lse = buf.view(2, 1, 3, 7)
+    shifted = buf[1:22].view_as(mass)
+    alias = acc.flatten()[-21:].view_as(mass)
+    for weights, incoming in ((mass, shifted), (shifted, mass), (mass, mass), (alias, lse), (mass, alias)):
+        with pytest.raises(ValueError, match="overlap"):
+            ck.ring_update(acc, weights, part, incoming, 0)
+        assert not acc.count_nonzero() and torch.equal(buf, before)
+
+    ck.ring_update(acc, mass, part, lse, 0)
+    assert torch.equal(mass, lse) and torch.equal(acc, part.float())
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_nonfinite_partition_preserves_previous_rows():
+    acc = torch.full((1, 3, 1, 128), 1.25, device="cuda")
+    mass = torch.full((1, 1, 3), -2.5, device="cuda")
+    part = torch.full_like(acc, torch.nan, dtype=torch.bfloat16)
+    lse = torch.tensor([[[-torch.inf, torch.inf, torch.nan]]], device="cuda")
+    out = torch.empty_like(part)
+    ck.ring_update(acc, mass, part, lse, 1, out)
+    assert (acc == 1.25).all() and (mass == -2.5).all() and (out == 1.25).all()
+
+
+@requires_flash_decode
+@pytest.mark.skipif(IS_TURING or torch.version.hip is not None, reason="requires CUDA SM80+")
+def test_ring_ck_restores_partition_weight():
+    # Each partition centers to zero. Only its anchor and length distinguish
+    # the masses, so leaving either out changes the final mixture.
+    q = torch.ones(2, 7, 3, 128, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    q[0, 1].neg_()
+    q[:, 2, ::2].zero_()
+    acc = q.new_empty((2, 7, 3, 128), dtype=torch.float32)
+    mass = q.new_empty((2, 3, 7), dtype=torch.float32)
+    joined = q.new_empty(acc.shape)
+    weights = []
+    for step, (length, key) in enumerate(((1024, -0.125), (1025, 0.0625))):
+        k = q.new_full((2, length, 3, 128), key).transpose(1, 2)
+        v = q.new_full(k.shape, step)
+        part, lse = ck.ring_partial_ck_int8(q, k, v)
+        weights.append(q.float().sum(-1) * key / math.sqrt(128) + math.log(length))
+        torch.testing.assert_close(lse, weights[-1], atol=2e-5, rtol=0)
+        ck.ring_update(acc, mass, part.transpose(1, 2), lse, step, joined if step else None)
+    total = torch.logaddexp(*weights)
+    torch.testing.assert_close(mass, total, atol=2e-5, rtol=0)
+    expected = (weights[1] - total).exp().transpose(1, 2).unsqueeze(-1)
+    torch.testing.assert_close(joined.float(), expected.expand_as(acc), atol=0.003, rtol=0)
 
 
 def _decode_operands(batch=2, capacity=256, kv_heads=2, groups=4, head_dim=128):
