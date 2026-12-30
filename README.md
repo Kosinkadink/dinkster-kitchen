@@ -402,7 +402,8 @@ logging.getLogger("dinkster_kitchen.dispatch").setLevel(logging.DEBUG)
 
 ## Testing
 
-Run the test suite with pytest:
+Run the test suite with pytest on standard GIL Python 3.14. The development
+interpreter default is 3.14; native wheels still target the Python 3.12 stable ABI.
 
 ```bash
 # Run all tests
