@@ -4,8 +4,21 @@ Measures `dinkster_kitchen.adapters` against ComfyUI's own code for the same
 operation, one sweep at a time around a fixed real layer (a Flux attention
 projection: 3072 x 3072, rank 32, 4096 tokens).
 
+Run from the [Kitchen source checkout](../../README.md#from-source) with
+PyTorch and a matching Triton build for NVIDIA CUDA or Intel XPU. The runner
+imports `triton` even when measuring the eager implementation. This benchmark
+measures individual operations on an accelerator, not end-to-end workflow time.
+To sample every other token count for LoRA:
+
+```bash
+python -m samples.adapter_bench.run --out samples/adapter_bench/out --family lora --sweep tokens --quick
 ```
-python -m samples.adapter_bench.run --out samples/adapter_bench/out [--family lora] [--sweep tokens] [--quick]
+
+Plot the resulting JSON with Matplotlib. Replace `sm_120` with the directory
+created for your accelerator under `out`:
+
+```bash
+python -m pip install matplotlib
 python -m samples.adapter_bench.plot.plot_all --dir samples/adapter_bench/out/sm_120
 ```
 

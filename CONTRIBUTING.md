@@ -1,10 +1,27 @@
-# Contributing to ComfyKitchen
+# Contributing to Dinkster Kitchen
 
-Welcome, and thank you for your interest in contributing to ComfyKitchen!
+Follow the [source build instructions](README.md#from-source) in a separate
+environment. Run the [tests](README.md#testing) for the backends you change.
+
+## Syncing the fork
+
+For maintainers bringing in upstream changes, add the remote once, then fetch
+and merge on a working branch:
+
+```bash
+git remote add upstream https://github.com/Comfy-Org/comfy-kitchen.git
+git fetch upstream
+git merge upstream/main
+```
+
+Preserve the fork's package name, version, project URLs and workflow gates.
+Check new imports and environment variables for `comfy_kitchen` and
+`COMFY_KITCHEN` references that need the `dinkster_kitchen` and
+`DINKSTER_KITCHEN` names. Rebuild and run the tests after resolving conflicts.
 
 ## License
 
-By contributing to ComfyKitchen, you agree that your contributions will be licensed under the Apache License 2.0. See the [LICENSE](LICENSE) file for details.
+By contributing to Dinkster Kitchen, you agree that your contributions will be licensed under the Apache License 2.0. See the [LICENSE](LICENSE) file for details.
 
 ## Developer Certificate of Origin (DCO)
 
@@ -48,4 +65,3 @@ By making a contribution to this project, I certify that:
     maintained indefinitely and may be redistributed consistent with
     this project or the open source license(s) involved.
 ```
-

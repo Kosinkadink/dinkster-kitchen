@@ -1,34 +1,47 @@
 # Dinkster Kitchen
 
-Fast kernel library for Diffusion inference with multiple compute backends.
+Dinkster Kitchen provides PyTorch operations for diffusion inference, including
+weight quantization, attention and rotary embeddings. It selects an implementation
+for each operation based on the tensor and available hardware.
 
-## Dinkster fork
+**To install or update Dinkster, start with [Dinkster](https://github.com/Kosinkadink/Dinkster).**
+Its Python runtime selects compatible dependencies. Installing this library
+separately does not install the editor or switch the runtime to this fork.
 
-This repository is the Dinkster fork of
-[Comfy-Org/comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen). The
-distribution is published as `dinkster-kitchen` and the importable package is
-renamed `dinkster_kitchen`, so this fork installs side by side with the
-upstream `comfy-kitchen` distribution without touching its files. Dinkster
-Kitchen uses its own three-part release numbers. Check the release notes for
-the upstream revision included in a release.
+## Try the Python package
 
-Sync upstream changes with:
+Use a separate virtual environment with Python 3.12+ and
+[PyTorch](https://pytorch.org/get-started/locally/) 2.7+ for your platform.
+Install PyTorch first. A CPU build is enough for this example.
 
 ```bash
-git remote add upstream https://github.com/Comfy-Org/comfy-kitchen.git
-git fetch upstream
-git merge upstream/main
+python -m pip install packaging dinkster-kitchen
 ```
 
-Expected merge conflicts are limited to the fork metadata that already diverges
-here: the project name, version and Homepage URL in `pyproject.toml`, and the
-repository gates in the `.github/workflows/` files. After merging, re-run the
-case-preserving token rename `comfy_kitchen` -> `dinkster_kitchen` (and
-`COMFY_KITCHEN` -> `DINKSTER_KITCHEN`) over the merged tree, because newly
-merged upstream files carry the upstream import name again, then build and run
-the test suite.
+```python
+import torch
+import dinkster_kitchen as ck
+
+x = torch.tensor([[1.0, -2.0], [0.5, 4.0]])
+with ck.use_backend("eager"):
+    q = ck.quantize_per_tensor_fp8(x, torch.tensor(1.0))
+print(q.dtype)  # torch.float8_e4m3fn
+torch.testing.assert_close(q.float(), x)  # These values fit exactly in FP8.
+print(ck.list_backends())
+```
+
+This fork of [Comfy Kitchen](https://github.com/Comfy-Org/comfy-kitchen)
+imports as `dinkster_kitchen`, so it can coexist with `comfy_kitchen`.
+The [PyPI release](https://pypi.org/project/dinkster-kitchen/) and this
+checkout can differ. For example, 0.2.35.post1 accepts Python 3.10+, while
+this source tree requires 3.12+. Check `list_backends()` for your installation.
 
 ## Backend Capabilities Matrix
+
+The table describes selected operations in this checkout. A `Y` means an
+implementation exists, subject to device, dtype and shape constraints. The
+experimental HIP build and the [adapter benchmarks](https://github.com/Kosinkadink/dinkster-kitchen/tree/main/samples/adapter_bench)
+are source paths, not features guaranteed by a published wheel.
 
 | Function                    | eager | cuda | triton | hip | ascend |
 |-----------------------------|-------|------|--------|-----|-----|
@@ -211,8 +224,8 @@ DINKSTER_KITCHEN_BUILD_HIP=1 pip install .
 ```
 
 Architectures default to the validated GPUs the build machine can see, or to
-every target in the backend's architecture manifest when it can see none (a CI
-box), which is what the wheels carry. Detection reads the visible devices
+every target in the backend's architecture manifest when it can see none.
+Detection reads the visible devices
 through PyTorch, so under PEP 517 build isolation (a plain `pip install .`) it
 sees nothing and falls back to the full target list; set `COMFY_HIP_ARCHS`, or
 pass `--no-build-isolation`, to build for the local GPU instead. Building for
@@ -254,51 +267,49 @@ The library provides `QuantizedTensor`, a `torch.Tensor` subclass that transpare
 | `TensorCoreMXFP8Layout`| MXFP8 E4M3   | SM ≥ 10.0 (Blackwell) | Block quantization with 32-element blocks, E8M0 scales |
 
 ```python
-from dinkster_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout, TensorCoreNVFP4Layout
+import torch
+from dinkster_kitchen.tensor import QuantizedTensor
 
-# Quantize a tensor
-x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
-qt = QuantizedTensor.from_float(x, TensorCoreFP8Layout)
-
-# Operations dispatch to optimized kernels automatically
-output = torch.nn.functional.linear(qt, weight_qt)
-
-# Dequantize back to float
-dq = qt.dequantize()
+x = torch.eye(4)
+qt = QuantizedTensor.from_float(x, "TensorCoreFP8Layout")
+torch.testing.assert_close(qt.dequantize(), x)
 ```
 
 
-## Installation
-
-### From PyPI
+## Wheels and source builds
 
 ```bash
-# Install default (Linux/Windows/MacOS)
-pip install dinkster-kitchen
-
-# Install with CUBLAS for NVFP4 (+Blackwell)
-pip install dinkster-kitchen[cublas]
+# Optional cuBLAS dependency for NVFP4 on Blackwell
+python -m pip install "dinkster-kitchen[cublas]"
 ```
 
 ### Package Variants
 
 - **CUDA wheels**: Linux x86_64 and aarch64, Windows x64 and ARM64
-- **Pure Python wheel**: Any platform, eager and triton backends only
+- **Pure Python wheel**: No compiled CUDA or HIP extension. Eager uses PyTorch.
 
-Each CUDA platform uses one `cp312-abi3` wheel for CPython 3.12 and newer
-with the stable ABI. The `py3-none-any` CPU wheel also requires Python 3.12+.
+This checkout targets `cp312-abi3` for native wheels and `py3-none-any`
+for pure Python. Both require Python 3.12+ when built from this tree.
 
 ### From Source
 
+Install PyTorch first. Choose one of the following builds from the repository
+root. With the CUDA toolkit installed, use a regular or editable installation:
+
 ```bash
-# Standard installation with CUDA support
 pip install .
 
-# Development installation
+# Or, for development with test dependencies
 pip install -e ".[dev]"
+```
 
-# For faster rebuilds during development (skip build isolation)
-pip install -e . --no-build-isolation -v
+Without a GPU toolchain, start with an empty `dist` directory and build a
+pure Python wheel:
+
+```bash
+python -m pip install setuptools wheel nanobind packaging
+python setup.py bdist_wheel --no-cuda
+python -m pip install --no-index --find-links dist --force-reinstall --no-deps dinkster-kitchen
 ```
 
 #### Build Options
@@ -338,28 +349,6 @@ python setup.py build_ext --debug-build --lineinfo bdist_wheel
 - **nanobind**: ≥2.0.0 (for building from source)
 - **CMake**: ≥3.26 (for building from source; the abi3 modules need FindPython's `Development.SABIModule`)
 
-## Quick Start
-
-```python
-import dinkster_kitchen as ck
-import torch
-
-# Automatic backend selection (hip -> cuda -> triton -> eager)
-x = torch.randn(100, 100, device="cuda")
-scale = torch.tensor([1.0], device="cuda")
-result = ck.quantize_per_tensor_fp8(x, scale)
-
-# Check which backends are available
-print(ck.list_backends())
-
-# Force a specific backend
-result = ck.quantize_per_tensor_fp8(x, scale, backend="eager")
-
-# Temporarily use a different backend
-with ck.use_backend("triton"):
-    result = ck.quantize_per_tensor_fp8(x, scale)
-```
-
 ## Backend System
 
 The library supports multiple backends:
@@ -367,18 +356,15 @@ The library supports multiple backends:
 - **cuda**: Custom CUDA C kernels (CUDA only)
 - **hip**: Custom HIP kernels (WMMA GEMMs on RDNA3/3.5/4; non-WMMA kernels also on RDNA2)
 - **triton**: Triton JIT-compiled kernels
+- **ascend**: Huawei NPU operators through torch-npu
+- **tilelang**: Optional adapter kernels installed with the source `tilelang` extra
 
 ### Automatic Backend Selection
 
-When you call a function, the registry selects the best backend by checking **constraints** in priority order (`hip` → `cuda` → `triton` → `eager`):
-
-```python
-# Backend is selected automatically based on input constraints
-result = ck.quantize_per_tensor_fp8(x, scale)
-
-# On CPU tensors → falls back to eager (only backend supporting CPU)
-# On CUDA tensors → uses cuda or triton (higher priority)
-```
+Omit `with ck.use_backend("eager"):` to let the registry try enabled
+backends in priority order. The order depends on the runtime. A CPU tensor
+uses eager for the FP8 example above. An operation without an eager
+implementation may require a specific accelerator.
 
 ### Constraint System
 

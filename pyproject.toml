@@ -16,7 +16,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dinkster-kitchen"
 version = "0.2.45"
-description = "Fast Kernel Library for ComfyUI with multiple compute backends"
+description = "PyTorch kernels for quantization, attention and diffusion inference in Dinkster"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
@@ -31,6 +31,7 @@ dependencies = ["packaging"]
 
 [project.urls]
 Homepage = "https://github.com/Kosinkadink/dinkster-kitchen"
+"Install Dinkster" = "https://github.com/Kosinkadink/Dinkster"
 
 [project.optional-dependencies]
 cublas = [
