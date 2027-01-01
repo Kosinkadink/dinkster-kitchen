@@ -10,24 +10,25 @@ separately does not install the editor or switch the runtime to this fork.
 
 ## Try the Python package
 
-Use a separate virtual environment with Python 3.12+ and
-[PyTorch](https://pytorch.org/get-started/locally/) 2.7+ for your platform.
-Install PyTorch first. A CPU build is enough for this example.
+Use a fresh Python 3.12 environment on Linux or Windows with an NVIDIA GPU
+(Ada or newer for this FP8 example) and a CUDA 13.0-compatible driver.
+Install CUDA PyTorch first, then run the example outside the checkout.
 
 ```bash
-python -m pip install packaging dinkster-kitchen
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+python -m pip install numpy packaging dinkster-kitchen==0.2.35.post1
 ```
 
 ```python
 import torch
 import dinkster_kitchen as ck
 
-x = torch.tensor([[1.0, -2.0], [0.5, 4.0]])
-with ck.use_backend("eager"):
-    q = ck.quantize_per_tensor_fp8(x, torch.tensor(1.0))
-print(q.dtype)  # torch.float8_e4m3fn
+assert torch.cuda.is_available()
+x = torch.tensor([[1.0, -2.0], [0.5, 4.0]], device="cuda")
+q = ck.quantize_per_tensor_fp8(x, torch.tensor(1.0, device=x.device))
+assert q.is_cuda and q.dtype == torch.float8_e4m3fn
 torch.testing.assert_close(q.float(), x)  # These values fit exactly in FP8.
-print(ck.list_backends())
+print(q.device, q.dtype)
 ```
 
 This fork of [Comfy Kitchen](https://github.com/Comfy-Org/comfy-kitchen)
@@ -270,7 +271,7 @@ The library provides `QuantizedTensor`, a `torch.Tensor` subclass that transpare
 import torch
 from dinkster_kitchen.tensor import QuantizedTensor
 
-x = torch.eye(4)
+x = torch.eye(4, device="cuda")
 qt = QuantizedTensor.from_float(x, "TensorCoreFP8Layout")
 torch.testing.assert_close(qt.dequantize(), x)
 ```
@@ -303,22 +304,12 @@ pip install .
 pip install -e ".[dev]"
 ```
 
-Without a GPU toolchain, start with an empty `dist` directory and build a
-pure Python wheel:
-
-```bash
-python -m pip install setuptools wheel nanobind packaging
-python setup.py bdist_wheel --no-cuda
-python -m pip install --no-index --find-links dist --force-reinstall --no-deps dinkster-kitchen
-```
-
 #### Build Options
 
 These options require using `setup.py` directly (not `pip install`):
 
 | Option | Command | Description | Default                                                                     |
 |--------|---------|-------------|-----------------------------------------------------------------------------|
-| `--no-cuda` | `python setup.py bdist_wheel --no-cuda` | Disable CUDA; without `--hip`, build a CPU-only wheel | Enabled (build with CUDA)                                                   |
 | `--hip` | `python setup.py bdist_wheel --hip` | Add HIP explicitly (including to a CUDA build) | Auto only when CUDA is unavailable                                          |
 | `--no-hip` | `python setup.py bdist_wheel --no-hip` | Disable HIP | Disabled                                                                    |
 | `--hip-archs=...` | `python setup.py build_ext --hip-archs="gfx1200;gfx1201"` | HIP architectures to build for | Visible supported AMD GPUs, otherwise all supported targets                 |
@@ -327,9 +318,6 @@ These options require using `setup.py` directly (not `pip install`):
 | `--lineinfo` | `python setup.py build_ext --lineinfo` | Enable NVCC line info for profiling | Disabled                                                                    |
 
 ```bash
-# Build CPU-only wheel (pure Python, no CUDA required)
-python setup.py bdist_wheel --no-cuda
-
 # Build with custom CUDA architectures
 python setup.py build_ext --cuda-archs="80;89" bdist_wheel
 
@@ -361,10 +349,9 @@ The library supports multiple backends:
 
 ### Automatic Backend Selection
 
-Omit `with ck.use_backend("eager"):` to let the registry try enabled
-backends in priority order. The order depends on the runtime. A CPU tensor
-uses eager for the FP8 example above. An operation without an eager
-implementation may require a specific accelerator.
+The registry tries enabled backends in priority order for the input device.
+The FP8 example checks that the result stays on the GPU. It does not force a
+particular kernel. Use `ck.list_backends()` to inspect available backends.
 
 ### Constraint System
 
